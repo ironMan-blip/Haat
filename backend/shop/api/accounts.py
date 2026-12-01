@@ -13,12 +13,14 @@ from rest_framework.response import Response
 
 from ..auth import (AnonThrottle, CsrfProtected, ScopedThrottle, UserThrottle, email_username, issue_token, locked_out,
                     login_fail_keys, record_login_failure, safe_next)
+from ..cart import join_guest_cart
 from ..serializers import RegisterSerializer
 from .checkout import claim_guest_orders
 
 
 def signed_in(request, user, status=200):
-    """Shared end of login and sign-up: move this session's guest orders over and hand out the token."""
+    """Shared end of login and sign-up: move this session's guest cart and orders over and hand out the token."""
+    join_guest_cart(request, user)
     claim_guest_orders(request, user)
     return Response({"token": issue_token(user).key, "username": user.username, "greeting": f"Hi, {user.username}",
                      "next": safe_next(request)},

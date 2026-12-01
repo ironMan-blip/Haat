@@ -991,6 +991,17 @@ class GuestCheckoutTests(APITestCase):
         self.assertEqual(self.client.get("/api/cart/").data["lines"], [])
         self.assertEqual([o["id"] for o in self.client.get("/api/orders/").data], [r.data["id"]])
 
+    def test_one_cart_per_account_and_guest_cart_joins_on_login(self):
+        phone = APIClient()  # the buyer's other device, already signed in
+        phone.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.user).key}")
+        phone.post("/api/cart/", {"product": self.case.pk, "quantity": 2}, format="json")
+        self.client.post("/api/cart/", {"product": self.case.pk, "quantity": 1}, format="json")  # as a guest
+        token = self.client.post("/api/auth/login/", {"username": "rahim", "password": "pass-1234-word"}).data["token"]
+        self.assertEqual(self.client.get("/api/cart/").data["count"], 0)  # the guest cart left the browser session
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+        for c in (self.client, phone):
+            self.assertEqual(c.get("/api/cart/").data["count"], 3)
+
     def test_guest_sees_only_own_session_orders(self):
         self.order()
         self.assertEqual(APIClient().get("/api/orders/").data, [])
@@ -1879,7 +1890,7 @@ class AiAppSignInTests(APITestCase):
         self.register("Fresh")
         self.assertTrue(App.objects.filter(client_id=self.client_id).exists())
 
-    def test_the_ai_cart_is_kept_by_the_app_not_by_a_cookie(self):
+    def test_the_account_cart_is_kept_by_the_app_not_by_a_cookie(self):
         p = Product.objects.create(category=Category.objects.create(name="C", slug="c"), name="P", slug="p",
                                    price=100, image="https://x.y/b.jpg", stock=5)
         access = self.tokens()["access_token"]
@@ -1887,7 +1898,7 @@ class AiAppSignInTests(APITestCase):
         self.assertEqual(res.status_code, 200, res.content)
         self.assertNotIn(settings.SESSION_COOKIE_NAME, res.cookies)  # nothing for the MCP server to keep
         self.assertEqual([l["quantity"] for l in self.bearer(access).get("/api/cart/").json()["lines"]], [2])
-        self.assertEqual(self.as_buyer().get("/api/cart/").json()["lines"], [])  # apart from the website cart
+        self.assertEqual([l["quantity"] for l in self.as_buyer().get("/api/cart/").json()["lines"]], [2])  # one cart
         self.bearer(access).post("/api/orders/", ADDR | {"expected_total": 260}, format="json")
         self.assertEqual(self.bearer(access).get("/api/cart/").json()["lines"], [])  # checkout empties it
 

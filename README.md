@@ -99,7 +99,7 @@ claude mcp add --transport http shop http://127.0.0.1:8100/mcp   # then /mcp in 
   never expire). The app stays signed in until the buyer changes their password or the app's tokens are
   deleted in admin; logging out of the website doesn't sign it out.
 - **App down:** every tool answers "The Haat app is not reachable at …" instead of failing.
-- AI carts are one per buyer, apart from the website cart, and live in the app's session table under a key only the server knows (`shop.auth.AiCartSession`). The MCP server stores nothing, so a restart keeps them.
+- One cart per account: the website (signed in) and AI apps share it. It lives in the app's session table under a key only the server knows (`shop.cart.AccountCart`), and a guest's cart joins it on login. The MCP server stores nothing, so a restart keeps it.
 
 | Tool | Does | API calls |
 | --- | --- | --- |
