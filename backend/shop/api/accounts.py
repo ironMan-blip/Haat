@@ -83,7 +83,7 @@ def me(request):
     """Who the token belongs to. The MCP server asks this to check an AI app's token before every request."""
     body = {"id": request.user.pk, "username": request.user.username}
     token = request.auth
-    if isinstance(token, AccessToken):  # an AI app's OAuth token
+    if isinstance(token, AccessToken) and token.application_id:  # an AI app's (admin-made tokens have no app)
         body |= {"client_id": token.application.client_id, "scopes": token.scope.split(), "resource": token.resource,
                  "expires": int(token.expires.timestamp())}
     return Response(body)

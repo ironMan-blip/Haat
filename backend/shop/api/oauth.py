@@ -3,6 +3,7 @@
 The app registers itself, then opens `authorize` in the buyer's browser. That hands the request to the React
 /connect page, which sends the buyer through the normal login if needed and asks them to allow the app;
 `Connect` checks the request again and answers. The app swaps the code for tokens at DOT's `token` view."""
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from django.http import HttpResponseRedirect
@@ -18,6 +19,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from ..auth import ExpiringTokenAuthentication
+
 
 def authorize(request):
     # The page is the React app's; the query is the app's request, passed on untouched, and Connect checks it.
@@ -29,6 +32,8 @@ class Connect(OAuthLibMixin, APIView):
     """GET: what the /connect page shows about the app asking. POST {"allow": true|false}: the signed-in buyer's
     answer. Both read the app's request from the query string and answer {"redirect": url} once the browser
     should go back to the app (with a code, or with an error the app understands)."""
+    # The buyer's own site login only: an AI app's token must not connect more apps without the buyer.
+    authentication_classes = [ExpiringTokenAuthentication]
     permission_classes = [IsAuthenticated]
 
     def authorization(self, request):
@@ -68,7 +73,7 @@ class Connect(OAuthLibMixin, APIView):
             return done
         try:
             uri, _, _, _ = self.create_authorization_response(
-                request._request, " ".join(scopes), credentials, allow=request.data.get("allow") is True)
+                request._request, " ".join(scopes), credentials, allow=isinstance(request.data, Mapping) and request.data.get("allow") is True)
         except OAuthToolkitError as error:  # "Don't allow" lands here too, as access_denied
             redirect, response = self.error_response(error)
             if not redirect:

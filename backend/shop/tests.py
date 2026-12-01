@@ -1766,3 +1766,18 @@ class AiAppSignInTests(APITestCase):
     def test_a_token_for_another_site_is_refused(self):
         tokens = self.tokens(resource="https://other.example/api")
         self.assertEqual(self.bearer(tokens["access_token"]).get("/api/auth/me/").status_code, 401)
+
+    def test_an_app_cannot_connect_apps_for_the_buyer(self):
+        app = self.bearer(self.tokens()["access_token"])
+        res = app.post(f"/api/oauth/connect/?{self.query()}", {"allow": True}, format="json")
+        self.assertEqual(res.status_code, 401)
+        self.assertNotIn("redirect", res.json())
+
+    def test_a_connect_answer_that_is_not_an_object_is_not_allow(self):
+        res = self.as_buyer().post(f"/api/oauth/connect/?{self.query()}", [True], format="json")
+        self.assertEqual(parse_qs(urlparse(res.json()["redirect"]).query)["error"], ["access_denied"])
+
+    def test_an_admin_made_token_with_no_app_is_not_an_app(self):
+        AccessToken.objects.create(user=self.user, token="t" * 40, scope="shop",
+                                   expires=timezone.now() + timedelta(hours=1))
+        self.assertEqual(self.bearer("t" * 40).get("/api/auth/me/").json(), {"id": self.user.pk, "username": "rahim"})
