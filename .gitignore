@@ -1,6 +1,5 @@
 backend/.venv/
 mcp-server/.venv/
-mcp-server/.state/
 backend/staticfiles/
 __pycache__/
 node_modules/
