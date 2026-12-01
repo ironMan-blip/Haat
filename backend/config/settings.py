@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -78,6 +79,9 @@ AUTH_PASSWORD_VALIDATORS = [
     for v in ['UserAttributeSimilarityValidator', 'MinimumLengthValidator',
               'CommonPasswordValidator', 'NumericPasswordValidator']
 ]
+# `manage.py test` only: the real hasher is slow on purpose, which only slows the suite.
+if sys.argv[1:2] == ['test']:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'Asia/Dhaka'  # a Bangladeshi shop: order dates and "today" in the admin
