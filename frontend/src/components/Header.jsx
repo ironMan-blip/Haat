@@ -1,4 +1,4 @@
-import { ShoppingCart, User } from 'lucide-react'
+import { Search, ShoppingCart, User } from 'lucide-react'
 import { Link, NavLink, useNavigate, useSearchParams } from 'react-router-dom'
 import { cn } from 'cn'
 import { useStore } from '../useStore'
@@ -26,7 +26,7 @@ export default function Header() {
           <label htmlFor="q" className="sr-only">{t.search_label}</label>
           <Input id="q" name="q" type="search" placeholder={t.search_placeholder} defaultValue={params.get('q') || ''} key={params.get('q')}
             className="h-11 rounded-r-none border-r-0 border-border bg-page focus-visible:bg-background focus-visible:ring-0" />
-          <Button className="h-11 rounded-l-none">{t.search}</Button>
+          <Button className="h-11 rounded-l-none max-md:w-12"><Search aria-hidden="true" strokeWidth={1.75} className="size-5 md:hidden" /><span className="max-md:sr-only">{t.search}</span></Button>
         </form>
         <nav className="ml-auto flex items-center whitespace-nowrap md:gap-1" aria-label={t.nav_label}>
           <NavLink to="/shop" className={navLink}>{t.shop}</NavLink>

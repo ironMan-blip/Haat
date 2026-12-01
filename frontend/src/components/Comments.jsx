@@ -87,7 +87,7 @@ export default function Comments({ slug }) {
         <p className="text-muted-foreground"><Button asChild variant="link" size="inline"><Link to={`/login?next=/p/${slug}`}>{page.login_prompt}</Link></Button></p>
       )}
       {threads.length === 0 ? <p className="text-muted-foreground">{page.empty}</p> : (
-        <ul className="grid gap-3">
+        <ul className="divide-y rounded-xl border bg-background">
           {threads.map((c) => <Comment key={c.id} c={c} ctx={ctx} />)}
         </ul>
       )}
@@ -105,7 +105,7 @@ function Comment({ c, ctx }) {
   const done = (ok) => { if (ok) setMode(null); return ok }
 
   return (
-    <li className="grid gap-2 rounded-xl border bg-background px-5 py-4 whitespace-pre-line wrap-anywhere">
+    <li className="grid gap-2 px-5 py-4 whitespace-pre-line wrap-anywhere">
       {c.author && <p className="text-muted-foreground"><strong>{c.author}</strong> · {c.date}{c.edited_label && ` · ${c.edited_label}`}</p>}
       {mode === 'edit' ? (
         <CommentForm page={page} text={c.text} placeholder={page.placeholder} label={a.save} cancel={() => setMode(null)}
@@ -141,7 +141,7 @@ function Comment({ c, ctx }) {
         </Button>
       )}
       {open && c.replies?.length > 0 && (
-        <ul className="ml-[clamp(12px,3vw,32px)] grid gap-3 [&>li]:bg-transparent">
+        <ul className="mt-1 ml-1 grid border-l-2 pl-[clamp(12px,3vw,24px)] [&>li]:px-0 [&>li]:py-2.5">
           {c.replies.map((r) => <Comment key={r.id} c={r} ctx={ctx} />)}
         </ul>
       )}

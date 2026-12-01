@@ -80,7 +80,7 @@ function Menu({ menu }) {
                   <img className="size-13 flex-none rounded-lg bg-page object-contain mix-blend-multiply md:size-16" src={p.thumb} alt="" width="64" height="64" loading="lazy" />
                   <span className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] gap-0.5">
                     <span className="flex justify-between gap-4"><b className="min-w-0 truncate font-semibold">{p.name}</b><span className="flex-none font-bold">{p.price_display}</span></span>
-                    <span className="line-clamp-2 text-small wrap-anywhere text-muted-foreground">{p.summary}</span>
+                    <span className="line-clamp-1 text-small wrap-anywhere text-muted-foreground">{p.summary}</span>
                     {p.note && <span className="text-small font-medium wrap-anywhere text-destructive">{p.note}</span>}
                   </span>
                 </Link>
