@@ -113,8 +113,11 @@ claude mcp add --transport http haat http://127.0.0.1:8100/mcp   # then /mcp in 
 
 Tests: `cd mcp-server && .venv/bin/python -m unittest discover tests` (no running app needed).
 
-CI (`.github/workflows/ci.yml`, every push/PR): backend tests on PostgreSQL, `pip-audit`, missing-migration check;
-frontend `npm audit`, lint and build.
+- Apps may only register for a buyer's sign-in (`authorization_code` + `refresh_token` grants); reusing an
+  old refresh token revokes that app's whole token chain (DOT reuse protection).
+
+CI (`.github/workflows/ci.yml`, every push/PR): backend tests on PostgreSQL (fast password hasher), `pip-audit`,
+missing-migration check; MCP server tests and `pip-audit` on Python 3.15; frontend `npm audit`, lint and build.
 
 ## Architecture
 
