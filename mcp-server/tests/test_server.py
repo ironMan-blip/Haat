@@ -1,6 +1,7 @@
 """Run: .venv/bin/python -m unittest discover tests. No Haat app needed: its /api is faked with MockTransport."""
 import json
 import unittest
+import unittest.mock
 
 import httpx2 as httpx
 from mcp import Client
@@ -98,6 +99,18 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         await self.call("view_cart", user="7")
         self.assertNotIn("cookie", seen[1].headers)  # buyer 8 never gets buyer 7's session
         self.assertEqual(seen[2].headers["cookie"], "sessionid=s-7")
+
+    async def test_jars_stay_bounded(self):
+        fake(lambda r: httpx.Response(200, json=CART))
+        with unittest.mock.patch.object(app, "MAX_JARS", 1):
+            await self.call("view_cart", user="7")
+            old = app._jars["7"][0]
+            await self.call("view_cart", user="8")
+            self.assertEqual(list(app._jars), ["7", "8"])  # 7 was just used: it may be mid-request
+            app._jars["7"][1] -= 120
+            await self.call("view_cart", user="8")
+        self.assertEqual(list(app._jars), ["8"])
+        self.assertTrue(old.is_closed)
 
 
 class VerifierTests(unittest.IsolatedAsyncioTestCase):

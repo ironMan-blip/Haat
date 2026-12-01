@@ -16,7 +16,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.conf import settings
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
-from oauth2_provider.models import AccessToken
+from oauth2_provider.models import AccessToken, get_application_model
 from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient, APITestCase
@@ -1799,7 +1799,7 @@ class AiAppSignInTests(APITestCase):
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, format="json")
 
     def test_an_app_cannot_take_the_shops_name(self):
-        for name in ("Haat", "H.A.A.T Official", "ｈａａｔ shop", "haat​"):
+        for name in ("Haat", "H.A.A.T Official", "ｈａａｔ shop", "haat​", "hāat", "hаat", "һaaт"):
             res = self.register(name)
             self.assertEqual((res.status_code, res.json()["error"]), (400, "invalid_client_metadata"), name)
         reg = self.register("Cursor").json()
@@ -1809,5 +1809,23 @@ class AiAppSignInTests(APITestCase):
         self.assertEqual(res.status_code, 400)
 
     def test_app_registration_is_rate_limited(self):
-        codes = [self.register(f"App {i}").status_code for i in range(20)]  # setUp registered one already
-        self.assertEqual((codes[:19], codes[19]), ([201] * 19, 429))
+        codes = [self.register(f"App {i}").status_code for i in range(60)]  # setUp registered one already
+        self.assertEqual((codes[:59], codes[59]), ([201] * 59, 429))
+
+    def test_token_swaps_are_rate_limited(self):
+        codes = [self.refresh("nope").status_code for _ in range(61)]
+        self.assertEqual((codes[:60], codes[60]), ([400] * 60, 429))
+
+    def test_apps_no_buyer_connected_are_pruned_after_a_day(self):
+        self.tokens()  # setUp's app is connected
+        idle = self.register("Idle").json()["client_id"]
+        App = get_application_model()
+        App.objects.update(created=timezone.now() - timedelta(days=2))
+        self.register("Fresh")
+        self.assertEqual(set(App.objects.values_list("name", flat=True)), {"Claude Code", "Fresh"})
+        self.assertFalse(App.objects.filter(client_id=idle).exists())
+
+    def test_an_apps_registration_token_is_not_a_sign_in(self):
+        app = self.bearer(self.register("X").json()["registration_access_token"])
+        for path in ("/api/products/", "/api/auth/me/"):
+            self.assertEqual(app.get(path).status_code, 401, path)

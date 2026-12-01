@@ -5,6 +5,7 @@ an app that is down, or that refuses a call, into one readable line for the mode
 import hashlib
 import os
 import time
+from collections import OrderedDict
 
 import httpx2 as httpx  # the HTTP client the MCP SDK ships with
 from mcp.server.auth.provider import AccessToken
@@ -42,15 +43,27 @@ def first_message(res):
 
 # The cart lives in the app's session cookie, so each buyer keeps one cookie jar here.
 # shortcut: in memory, so restarting this server empties AI carts; move carts onto the account to keep them.
-_jars: dict[str, httpx.AsyncClient] = {}
+MAX_JARS = 1000  # past this, the least recently used buyer's jar (and so their AI cart) goes
+_jars: OrderedDict[str, list] = OrderedDict()  # jar key: [client, last used], least recently used first
+
+
+async def jar(key):
+    now = time.monotonic()
+    entry = _jars.pop(key, None) or [new_client(), now]
+    entry[1] = now
+    _jars[key] = entry
+    while len(_jars) > MAX_JARS:
+        old_key, (old, used) = next(iter(_jars.items()))
+        if now - used < 60:  # may still be mid-request (timeout 10s); go over the cap for now
+            break
+        del _jars[old_key]
+        await old.aclose()
+    return entry[0]
 
 
 async def call(token: AccessToken, method: str, path: str, **kwargs):
     """One API call as the token's buyer. Returns the JSON body; raises ToolError with the app's own message."""
-    jar = token.subject or token.token  # a token left unchecked while the app was down keeps its own jar
-    if jar not in _jars:
-        _jars[jar] = new_client()
-    http = _jars[jar]
+    http = await jar(token.subject or token.token)  # a token left unchecked while the app was down keeps its own jar
     headers = {"Authorization": f"Bearer {token.token}"}
     if method != "GET":
         if "csrftoken" not in http.cookies:

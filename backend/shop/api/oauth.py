@@ -5,10 +5,12 @@ The app registers itself, then opens `authorize` in the buyer's browser. That ha
 `Connect` checks the request again and answers. The app swaps the code for tokens at DOT's `token` view."""
 import json
 from collections.abc import Mapping
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import path
+from django.utils import timezone
 from oauth2_provider import views as dot
 from oauth2_provider.exceptions import OAuthToolkitError
 from oauth2_provider.models import get_application_model
@@ -19,7 +21,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..auth import AppRegisterThrottle, ExpiringTokenAuthentication, borrows_shop_name
+from ..auth import AppRegisterThrottle, AppTokenThrottle, ExpiringTokenAuthentication, borrows_shop_name
+
+UNUSED_APP_TTL = timedelta(days=1)
 
 
 def authorize(request):
@@ -82,19 +86,35 @@ class Connect(OAuthLibMixin, APIView):
         return Response({"redirect": uri})
 
 
-class AppRegistration:
-    """DOT's self-registration (RFC 7591 register/ and its RFC 7592 updates), refusing names that pass as the
-    shop's own and, for new apps, more than the app_register rate per IP."""
+class IpLimited:
+    """POSTs per IP (`ip_throttle`) for DOT's plain Django views, which DRF's throttles don't reach."""
+    ip_throttle = AppTokenThrottle
 
     def dispatch(self, request, *args, **kwargs):
         if request.method == "POST":
-            throttle = AppRegisterThrottle()
+            throttle = self.ip_throttle()
             if not throttle.allow_request(request, self):
                 res = JsonResponse({"error": "too_many_requests",
-                                    "error_description": "Too many apps registered from here. Try again later."},
-                                   status=429)
+                                    "error_description": "Too many requests from here. Try again later."}, status=429)
                 res["Retry-After"] = str(int(throttle.wait() or 60))
                 return res
+        return super().dispatch(request, *args, **kwargs)
+
+
+class Token(IpLimited, dot.TokenView):
+    pass
+
+
+class RevokeToken(IpLimited, dot.RevokeTokenView):
+    pass
+
+
+class AppRegistration(IpLimited):
+    """DOT's self-registration (RFC 7591 register/ and its RFC 7592 updates), refusing names that pass as the
+    shop's own and, for new apps, more than the app_register rate per IP."""
+    ip_throttle = AppRegisterThrottle
+
+    def dispatch(self, request, *args, **kwargs):
         if request.method in ("POST", "PUT"):
             try:
                 data = json.loads(request.body)
@@ -108,7 +128,13 @@ class AppRegistration:
 
 
 class Register(AppRegistration, dot.DynamicClientRegistrationView):
-    pass
+    def post(self, request, *args, **kwargs):
+        # Apps that registered but no buyer ever connected go after a day, so sign-up spam can't pile up.
+        App = get_application_model()
+        App.objects.filter(registration_source=App.RegistrationSource.DCR, created__lt=timezone.now() - UNUSED_APP_TTL,
+                           grant=None, refreshtoken=None,
+                           ).exclude(accesstoken__user__isnull=False).delete()  # its registration token has no user
+        return super().post(request, *args, **kwargs)
 
 
 class RegisterManagement(AppRegistration, dot.DynamicClientRegistrationManagementView):
@@ -119,8 +145,8 @@ class RegisterManagement(AppRegistration, dot.DynamicClientRegistrationManagemen
 urlpatterns = [
     path("authorize/", authorize, name="authorize"),
     path("connect/", Connect.as_view(), name="connect"),
-    path("token/", dot.TokenView.as_view(), name="token"),
-    path("revoke_token/", dot.RevokeTokenView.as_view(), name="revoke-token"),
+    path("token/", Token.as_view(), name="token"),
+    path("revoke_token/", RevokeToken.as_view(), name="revoke-token"),
     # Apps register themselves (RFC 7591), as in DOT's dcr_urlpatterns
     path("register/", Register.as_view(), name="dcr-register"),
     path("register/<str:client_id>/", RegisterManagement.as_view(), name="dcr-register-management"),

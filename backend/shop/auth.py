@@ -152,6 +152,9 @@ class OAuth2Authentication(oauth2_drf.OAuth2Authentication):
         found = super().authenticate(request)
         if found is None and request.headers.get("Authorization", "").startswith("Bearer "):
             raise exceptions.AuthenticationFailed("This app was signed out. Connect it to your account again.")
+        # An app's registration token (RFC 7592) is an AccessToken too, with no buyer and its own scope.
+        if found and (found[0] is None or "shop" not in found[1].scope.split()):
+            raise exceptions.AuthenticationFailed("This token can't be used here. Connect the app to your account.")
         if found and not found[0].is_active:  # DOT doesn't check; DRF's own tokens refuse these too
             raise exceptions.AuthenticationFailed("This account is disabled.")
         match = request.resolver_match
@@ -160,17 +163,34 @@ class OAuth2Authentication(oauth2_drf.OAuth2Authentication):
         return found
 
 
-class AppRegisterThrottle(ClientIdent, throttling.SimpleRateThrottle):
-    """AI app sign-ups (RFC 7591 register/) per IP: anyone may register, so this keeps the app table from flooding."""
-    scope = "app_register"
+class IpThrottle(ClientIdent, throttling.SimpleRateThrottle):
+    """Per IP, for DOT's plain Django views (no DRF user to look at)."""
 
-    def get_cache_key(self, request, view):  # a plain Django request: no DRF user to look at
+    def get_cache_key(self, request, view):
         return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
 
 
+class AppRegisterThrottle(IpThrottle):
+    """AI app sign-ups (RFC 7591 register/): anyone may register, so this keeps the app table from flooding."""
+    scope = "app_register"
+
+
+class AppTokenThrottle(IpThrottle):
+    """AI apps swapping codes and refresh tokens: each app does this about hourly, so a flood is a script."""
+    scope = "app_token"
+
+
+# Letters from other alphabets that read as h, a or t in Latin.
+# shortcut: a hand list, not Unicode's full confusables table; add letters as look-alikes turn up.
+LOOKALIKES = str.maketrans({"а": "a", "ɑ": "a", "α": "a", "һ": "h", "հ": "h", "т": "t", "τ": "t"})
+
+
 def borrows_shop_name(name):
-    """True for an app name that passes as the shop's own ("Haat", "H.A.A.T Official", "ＨＡＡＴ")."""
-    folded = unicodedata.normalize("NFKC", name).casefold() if isinstance(name, str) else ""
+    """True for an app name that passes as the shop's own ("Haat", "H.A.A.T Official", "ＨＡＡＴ", "hāat", "hаat")."""
+    if not isinstance(name, str):
+        return False
+    bare = "".join(ch for ch in unicodedata.normalize("NFKD", name) if not unicodedata.combining(ch))
+    folded = unicodedata.normalize("NFKC", bare).casefold().translate(LOOKALIKES)
     return "haat" in "".join(ch for ch in folded if ch.isalnum())
 
 
