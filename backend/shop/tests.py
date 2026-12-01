@@ -511,6 +511,9 @@ class ShopApiTests(APITestCase):
         self.assertEqual(APIClient().post(f"/api/comments/{top}/like/").status_code, 401)
         t = karim.get(url).data["results"][0]
         self.assertEqual((t["text"], t["edited_label"], t["liked"], t["mine"]), ("Battery life?", "edited", True, False))
+        # The server says where a reply button goes: signed in, top-level only.
+        self.assertEqual((t["can_reply"], t["replies"][0]["can_reply"]), (True, False))
+        self.assertFalse(APIClient().get(url).data["results"][0]["can_reply"])
         self.assertEqual([(r["text"], r["mine"]) for r in t["replies"]], [("Lasts a day", True)])
         gone = self.client.delete(f"/api/comments/{top}/").data  # has a reply: placeholder
         self.assertEqual((gone["removed"], gone["comment"]["deleted"]), ([], True))

@@ -119,7 +119,7 @@ function Comment({ c, ctx }) {
             onClick={() => ctx.change(`${url}like/`, { method: c.liked ? 'DELETE' : 'POST' })}>
             <Heart aria-hidden="true" strokeWidth={1.75} className={c.liked ? 'fill-current' : undefined} /> {c.likes}
           </Button>
-          {auth && !c.is_reply && <Button type="button" variant="link" size="inline" onClick={() => setMode('reply')}>{a.reply}</Button>}
+          {c.can_reply &&<Button type="button" variant="link" size="inline" onClick={() => setMode('reply')}>{a.reply}</Button>}
           {c.mine && mode !== 'delete' && (
             <>
               <Button type="button" variant="link" size="inline" onClick={() => setMode('edit')}>{a.edit}</Button>

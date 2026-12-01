@@ -100,7 +100,8 @@ class CommentSerializer(serializers.ModelSerializer):
             "likes": len(likers),
             "liked": me in likers,
             "like_label": f"Like, {len(likers)}",
-            "is_reply": bool(c.parent_id),
+            # Same rule as the `parent` field: signed in, under a live top-level comment.
+            "can_reply": bool(me) and not c.parent_id and not c.deleted,
         }
         if self.context.get("threads") and not c.parent_id:  # a thread list: first page of replies too
             rs = c.first_replies  # prefetched by the view, one past the page to tell if there are more
