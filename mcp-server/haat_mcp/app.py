@@ -17,6 +17,7 @@ API_ORIGIN = "/".join(HAAT_API.split("/")[:3])
 MCP_URL = os.environ.get("MCP_RESOURCE_URL", "http://127.0.0.1:8100/mcp")  # must equal the backend's MCP_RESOURCE_URL
 VERIFY_SECONDS = 60  # a revoked sign-in or a disabled account stops working within this long
 DOWN = f"The Haat app is not reachable at {API_ORIGIN}. Start it and try again."
+NO_CSRF = "The Haat app didn't hand out its CSRF cookie, so changes can't be sent. Try again later."
 TRANSPORT = None  # tests put an httpx.MockTransport here
 
 
@@ -54,6 +55,8 @@ async def call(token: AccessToken, method: str, path: str, **kwargs):
     if method != "GET":
         if "csrftoken" not in http.cookies:
             await call(token, "GET", "/cart/")  # the app hands out its CSRF cookie with the cart
+        if "csrftoken" not in http.cookies:
+            raise ToolError(NO_CSRF)
         headers["X-CSRFToken"] = http.cookies["csrftoken"]
     try:
         res = await http.request(method, path, headers=headers, **kwargs)

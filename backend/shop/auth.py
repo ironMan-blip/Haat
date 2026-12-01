@@ -130,6 +130,20 @@ class ExpiringTokenAuthentication(TokenAuthentication):
         return user, token
 
 
+# What an AI app's token may do: what the "shop" scope promises the buyer (browse, cart, orders), no more.
+# Comments, likes and claiming orders stay with the buyer. Keys are full URL routes (see shop/api/urls.py).
+APP_ROUTES = {
+    "api/config/": {"GET"},
+    "api/products/": {"GET"},
+    "api/products/<slug:slug>/": {"GET"},
+    "api/products/<slug:slug>/comments/": {"GET"},
+    "api/cart/": {"GET", "POST"},
+    "api/cart/<path:key>/": {"PATCH", "DELETE"},
+    "api/orders/": {"GET", "POST"},
+    "api/auth/me/": {"GET"},
+}
+
+
 class OAuth2Authentication(oauth2_drf.OAuth2Authentication):
     """AI apps' tokens. DOT reads a bad Bearer token as no sign-in at all; here it fails, so an app whose sign-in
     was revoked can't go on as a guest (guest orders, a guest cart) while it thinks it is the buyer."""
@@ -140,7 +154,24 @@ class OAuth2Authentication(oauth2_drf.OAuth2Authentication):
             raise exceptions.AuthenticationFailed("This app was signed out. Connect it to your account again.")
         if found and not found[0].is_active:  # DOT doesn't check; DRF's own tokens refuse these too
             raise exceptions.AuthenticationFailed("This account is disabled.")
+        match = request.resolver_match
+        if found and request.method not in APP_ROUTES.get(match.route if match else "", ()):
+            raise exceptions.PermissionDenied("AI apps can't do this. The buyer can do it on the Haat site.")
         return found
+
+
+class AppRegisterThrottle(ClientIdent, throttling.SimpleRateThrottle):
+    """AI app sign-ups (RFC 7591 register/) per IP: anyone may register, so this keeps the app table from flooding."""
+    scope = "app_register"
+
+    def get_cache_key(self, request, view):  # a plain Django request: no DRF user to look at
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
+
+
+def borrows_shop_name(name):
+    """True for an app name that passes as the shop's own ("Haat", "H.A.A.T Official", "ＨＡＡＴ")."""
+    folded = unicodedata.normalize("NFKC", name).casefold() if isinstance(name, str) else ""
+    return "haat" in "".join(ch for ch in folded if ch.isalnum())
 
 
 def mcp_audience(request_uri, audiences):

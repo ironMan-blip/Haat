@@ -83,6 +83,12 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.headers["Origin"], app.API_ORIGIN)
         self.assertEqual(json.loads(post.content), {"product": 3, "quantity": 2, "options": {}})
 
+    async def test_no_csrf_cookie_says_so_and_sends_nothing(self):
+        seen = fake(lambda r: httpx.Response(200, json=CART))  # no Set-Cookie
+        result = await self.call("change_cart", {"item": "1", "quantity": 2})
+        self.assertEqual(self.text(result), app.NO_CSRF)
+        self.assertEqual([r.method for r in seen], ["GET"])
+
     async def test_each_buyer_has_their_own_cart(self):
         def handler(r):
             return httpx.Response(200, json=CART, headers={"Set-Cookie": f"sessionid=s-{r.headers['Authorization'][-1]}; Path=/"})

@@ -1654,6 +1654,7 @@ class AiAppSignInTests(APITestCase):
     REDIRECT = "http://127.0.0.1:33418/callback"
 
     def setUp(self):
+        cache.clear()  # app_register counts every setUp's registration
         self.user = User.objects.create_user("rahim", "r@x.com", "pass-1234-word")
         self.web = Token.objects.create(user=self.user)
         reg = self.client.post("/api/oauth/register/", {
@@ -1781,3 +1782,32 @@ class AiAppSignInTests(APITestCase):
         AccessToken.objects.create(user=self.user, token="t" * 40, scope="shop",
                                    expires=timezone.now() + timedelta(hours=1))
         self.assertEqual(self.bearer("t" * 40).get("/api/auth/me/").json(), {"id": self.user.pk, "username": "rahim"})
+
+    def test_an_app_only_browses_shops_and_orders(self):
+        app = self.bearer(self.tokens()["access_token"])
+        self.assertEqual(app.get("/api/products/").status_code, 200)
+        self.assertNotEqual(app.post("/api/cart/", {"product": 0, "quantity": 1}, format="json").status_code, 403)
+        for method, path in (("post", "/api/products/rice/comments/"), ("patch", "/api/comments/1/"),
+                             ("delete", "/api/comments/1/"), ("post", "/api/comments/1/like/"),
+                             ("get", "/api/comments/1/replies/"), ("post", "/api/orders/claim/"),
+                             ("get", "/api/cart/1/")):
+            self.assertEqual(getattr(app, method)(path, {}, format="json").status_code, 403, (method, path))
+
+    def register(self, name):
+        return APIClient().post("/api/oauth/register/", {
+            "client_name": name, "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, format="json")
+
+    def test_an_app_cannot_take_the_shops_name(self):
+        for name in ("Haat", "H.A.A.T Official", "ｈａａｔ shop", "haat​"):
+            res = self.register(name)
+            self.assertEqual((res.status_code, res.json()["error"]), (400, "invalid_client_metadata"), name)
+        reg = self.register("Cursor").json()
+        res = APIClient().put(f"/api/oauth/register/{reg['client_id']}/", {
+            "client_name": "Haat", "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none"},
+            format="json", HTTP_AUTHORIZATION=f"Bearer {reg['registration_access_token']}")
+        self.assertEqual(res.status_code, 400)
+
+    def test_app_registration_is_rate_limited(self):
+        codes = [self.register(f"App {i}").status_code for i in range(20)]  # setUp registered one already
+        self.assertEqual((codes[:19], codes[19]), ([201] * 19, 429))

@@ -3,12 +3,12 @@
 The app registers itself, then opens `authorize` in the buyer's browser. That hands the request to the React
 /connect page, which sends the buyer through the normal login if needed and asks them to allow the app;
 `Connect` checks the request again and answers. The app swaps the code for tokens at DOT's `token` view."""
+import json
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
-from django.http import HttpResponseRedirect
+from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import path
-from oauth2_provider import urls as dot_urls
 from oauth2_provider import views as dot
 from oauth2_provider.exceptions import OAuthToolkitError
 from oauth2_provider.models import get_application_model
@@ -19,7 +19,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..auth import ExpiringTokenAuthentication
+from ..auth import AppRegisterThrottle, ExpiringTokenAuthentication, borrows_shop_name
 
 
 def authorize(request):
@@ -82,11 +82,46 @@ class Connect(OAuthLibMixin, APIView):
         return Response({"redirect": uri})
 
 
+class AppRegistration:
+    """DOT's self-registration (RFC 7591 register/ and its RFC 7592 updates), refusing names that pass as the
+    shop's own and, for new apps, more than the app_register rate per IP."""
+
+    def dispatch(self, request, *args, **kwargs):
+        if request.method == "POST":
+            throttle = AppRegisterThrottle()
+            if not throttle.allow_request(request, self):
+                res = JsonResponse({"error": "too_many_requests",
+                                    "error_description": "Too many apps registered from here. Try again later."},
+                                   status=429)
+                res["Retry-After"] = str(int(throttle.wait() or 60))
+                return res
+        if request.method in ("POST", "PUT"):
+            try:
+                data = json.loads(request.body)
+            except ValueError:
+                data = None  # DOT answers bad JSON itself
+            if isinstance(data, dict) and borrows_shop_name(data.get("client_name")):
+                return JsonResponse({"error": "invalid_client_metadata",
+                                     "error_description": "An app can't use the shop's name. Pick another."},
+                                    status=400)
+        return super().dispatch(request, *args, **kwargs)
+
+
+class Register(AppRegistration, dot.DynamicClientRegistrationView):
+    pass
+
+
+class RegisterManagement(AppRegistration, dot.DynamicClientRegistrationManagementView):
+    pass
+
+
 # The URL names are DOT's: its metadata view finds the endpoints by them.
 urlpatterns = [
     path("authorize/", authorize, name="authorize"),
     path("connect/", Connect.as_view(), name="connect"),
     path("token/", dot.TokenView.as_view(), name="token"),
     path("revoke_token/", dot.RevokeTokenView.as_view(), name="revoke-token"),
-    *dot_urls.dcr_urlpatterns,  # register/: apps register themselves (RFC 7591)
+    # Apps register themselves (RFC 7591), as in DOT's dcr_urlpatterns
+    path("register/", Register.as_view(), name="dcr-register"),
+    path("register/<str:client_id>/", RegisterManagement.as_view(), name="dcr-register-management"),
 ]
