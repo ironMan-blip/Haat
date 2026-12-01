@@ -3,9 +3,11 @@
 The app owns everything (accounts, carts, prices, the words shown); this module passes calls through and turns
 an app that is down, or that refuses a call, into one readable line for the model."""
 import hashlib
+import json
 import os
 import time
 from collections import OrderedDict
+from http.cookiejar import Cookie
 
 import httpx2 as httpx  # the HTTP client the MCP SDK ships with
 from mcp.server.auth.provider import AccessToken
@@ -41,15 +43,62 @@ def first_message(res):
     return body.get("message") if isinstance(body, dict) else None
 
 
-# The cart lives in the app's session cookie, so each buyer keeps one cookie jar here.
-# shortcut: in memory, so restarting this server empties AI carts; move carts onto the account to keep them.
-MAX_JARS = 1000  # past this, the least recently used buyer's jar (and so their AI cart) goes
+# The cart lives in the app's session cookie, so each buyer keeps one cookie jar here, like a browser: in memory,
+# and on disk (STATE, owner-only) so a restart or a dropped jar keeps the buyer's AI cart.
+STATE = os.environ.get("HAAT_MCP_STATE", os.path.join(os.path.dirname(__file__), "..", ".state", "cookies.json"))
+MAX_JARS = 1000  # in memory; past this, the least recently used buyer's jar goes (its cookies stay in STATE)
 _jars: OrderedDict[str, list] = OrderedDict()  # jar key: [client, last used], least recently used first
+
+
+def _live(cookies):
+    now = time.time()
+    return [c for c in cookies if not c["expires"] or c["expires"] > now]
+
+
+def load_state():
+    """Buyer id: their saved cookies, without the ones that expired (as the app's sessions did)."""
+    try:
+        with open(STATE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: live for k, v in data.items() if isinstance(v, list) and (live := _live(v))}
+
+
+_saved = load_state()
+
+
+def remember(key, http):
+    cookies = [{"name": c.name, "value": c.value, "domain": c.domain, "domain_specified": c.domain_specified,
+                "path": c.path, "secure": c.secure, "expires": c.expires} for c in http.cookies.jar]
+    if not cookies or _saved.get(key) == cookies:
+        return
+    _saved[key] = cookies
+    for k in [k for k, v in _saved.items() if not _live(v)]:
+        del _saved[k]
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = f"{STATE}.tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:  # session ids: owner only
+        json.dump(_saved, f)
+    os.replace(tmp, STATE)
+
+
+def restore(http, cookies):
+    for c in cookies:
+        d = c["domain"]
+        http.cookies.jar.set_cookie(Cookie(0, c["name"], c["value"], None, False, d, c["domain_specified"],
+                                           d.startswith("."), c["path"], True, c["secure"], c["expires"], False,
+                                           None, None, {}))
 
 
 async def jar(key):
     now = time.monotonic()
-    entry = _jars.pop(key, None) or [new_client(), now]
+    entry = _jars.pop(key, None)
+    if entry is None:
+        entry = [new_client(), now]
+        restore(entry[0], _saved.get(key, []))
     entry[1] = now
     _jars[key] = entry
     while len(_jars) > MAX_JARS:
@@ -77,6 +126,8 @@ async def call(token: AccessToken, method: str, path: str, **kwargs):
         res = None
     if down(res):
         raise ToolError(DOWN)
+    if token.subject:  # a checked buyer; an unchecked token's jar is thrown away with it
+        remember(token.subject, http)
     if res.is_error:
         if res.status_code == 401:
             verifier.forget(token.token)

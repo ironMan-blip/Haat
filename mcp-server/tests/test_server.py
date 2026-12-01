@@ -1,5 +1,8 @@
 """Run: .venv/bin/python -m unittest discover tests. No Haat app needed: its /api is faked with MockTransport."""
 import json
+import os
+import stat
+import tempfile
 import unittest
 import unittest.mock
 
@@ -26,6 +29,8 @@ def fake(handler):
         seen.append(request)
         return handler(request)
     app.TRANSPORT = httpx.MockTransport(record)
+    app.STATE = os.path.join(tempfile.mkdtemp(), "cookies.json")  # never the real file
+    app._saved.clear()
     app._jars.clear()
     app.verifier.seen.clear()
     return seen
@@ -111,6 +116,25 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             await self.call("view_cart", user="8")
         self.assertEqual(list(app._jars), ["8"])
         self.assertTrue(old.is_closed)
+
+    async def test_a_restart_keeps_the_buyers_cart(self):
+        def handler(r):
+            if "cookie" in r.headers:
+                return httpx.Response(200, json=CART)
+            return httpx.Response(200, json=CART, headers=[("Set-Cookie", "sessionid=s-7; Max-Age=600; Path=/"),
+                                                           ("Set-Cookie", "old=x; Max-Age=0; Path=/")])
+        seen = fake(handler)
+        await self.call("view_cart")
+        self.assertEqual(stat.S_IMODE(os.stat(app.STATE).st_mode), 0o600)
+        app._jars.clear()  # the restart
+        app._saved = app.load_state()
+        await self.call("view_cart")
+        self.assertEqual(seen[-1].headers["cookie"], "sessionid=s-7")
+
+    async def test_unchecked_tokens_are_not_saved(self):
+        fake(lambda r: httpx.Response(200, json=CART, headers={"Set-Cookie": "sessionid=s; Path=/"}))
+        await self.call("view_cart", user="")
+        self.assertFalse(os.path.exists(app.STATE))
 
 
 class VerifierTests(unittest.IsolatedAsyncioTestCase):

@@ -223,8 +223,12 @@ def revoke_tokens_on_password_change(sender, instance, raw=False, **kwargs):
     old = User.objects.filter(pk=instance.pk).values_list("password", flat=True).first()
     if old is not None and old != instance.password:
         Token.objects.filter(user_id=instance.pk).delete()
-        for model in (RefreshToken, AccessToken, Grant):  # connected AI apps too
+        for model in (AccessToken, Grant):  # connected AI apps too
             model.objects.filter(user_id=instance.pk).delete()
+        # Refresh tokens are revoked, not deleted: the rows show the app was connected, so it isn't pruned as
+        # an app nobody used (shop.api.oauth.Register). Revoked before the grace period, so they fail at once.
+        grace = timedelta(seconds=settings.OAUTH2_PROVIDER["REFRESH_TOKEN_GRACE_PERIOD_SECONDS"] + 1)
+        RefreshToken.objects.filter(user_id=instance.pk, revoked=None).update(revoked=timezone.now() - grace)
 
 
 @receiver(pre_save, sender=User)

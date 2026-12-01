@@ -1825,6 +1825,16 @@ class AiAppSignInTests(APITestCase):
         self.assertEqual(set(App.objects.values_list("name", flat=True)), {"Claude Code", "Fresh"})
         self.assertFalse(App.objects.filter(client_id=idle).exists())
 
+    def test_an_app_signed_out_by_a_new_password_is_not_pruned(self):
+        tokens = self.tokens()
+        self.user.set_password("new-pass-5678-word")
+        self.user.save()
+        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 400)
+        App = get_application_model()
+        App.objects.update(created=timezone.now() - timedelta(days=2))
+        self.register("Fresh")
+        self.assertTrue(App.objects.filter(client_id=self.client_id).exists())
+
     def test_an_apps_registration_token_is_not_a_sign_in(self):
         app = self.bearer(self.register("X").json()["registration_access_token"])
         for path in ("/api/products/", "/api/auth/me/"):
