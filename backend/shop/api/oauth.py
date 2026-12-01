@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import path
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
 from oauth2_provider import views as dot
 from oauth2_provider.exceptions import OAuthToolkitError
 from oauth2_provider.models import get_application_model
@@ -86,6 +88,8 @@ class Connect(OAuthLibMixin, APIView):
         return Response({"redirect": uri})
 
 
+# DOT marks its views csrf_exempt on dispatch; overriding dispatch drops that, so each override marks it again.
+@method_decorator(csrf_exempt, name="dispatch")
 class IpLimited:
     """POSTs per IP (`ip_throttle`) for DOT's plain Django views, which DRF's throttles don't reach."""
     ip_throttle = AppTokenThrottle
@@ -109,6 +113,7 @@ class RevokeToken(IpLimited, dot.RevokeTokenView):
     pass
 
 
+@method_decorator(csrf_exempt, name="dispatch")
 class AppRegistration(IpLimited):
     """DOT's self-registration (RFC 7591 register/ and its RFC 7592 updates), refusing names that pass as the
     shop's own, grant types other than a buyer's sign-in and, for new apps, more than the app_register rate per IP."""

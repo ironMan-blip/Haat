@@ -7,13 +7,10 @@ from datetime import timedelta
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.contrib.sessions.backends import db as db_sessions  # SESSION_ENGINE; AiCartSession builds on it
-from django.contrib.sessions.backends.base import CreateError
 from django.core.exceptions import ValidationError
 from django.db.models.signals import pre_save
 from django.dispatch import receiver
 from django.utils import timezone
-from django.utils.crypto import salted_hmac
 from django.utils.http import url_has_allowed_host_and_scheme
 from oauth2_provider.contrib.rest_framework import authentication as oauth2_drf
 from oauth2_provider.models import AccessToken, Grant, RefreshToken
@@ -147,31 +144,6 @@ APP_ROUTES = {
 }
 
 
-class AiCartSession(db_sessions.SessionStore):
-    """The buyer's cart for their AI apps, one per buyer, kept here under a key only the server can work out.
-    The MCP server then holds no session cookie to lose on a restart or to leak from its disk. Saved on every
-    write, because SessionMiddleware only saves the cookie session, and never sent out as a cookie."""
-
-    def __init__(self, user):
-        self.key = salted_hmac("shop.ai-cart", str(user.pk)).hexdigest()[:32]
-        super().__init__(session_key=self.key)
-
-    def load(self):
-        data = super().load()
-        self._session_key = self.key  # a missing or expired row starts an empty cart under the same key
-        return data
-
-    def save(self, must_create=False):
-        try:
-            super().save(must_create=must_create or not self.exists(self.key))
-        except CreateError:  # a parallel request made the row first
-            super().save()
-
-    def __setitem__(self, key, value):
-        super().__setitem__(key, value)
-        self.save()
-
-
 class OAuth2Authentication(oauth2_drf.OAuth2Authentication):
     """AI apps' tokens. DOT reads a bad Bearer token as no sign-in at all; here it fails, so an app whose sign-in
     was revoked can't go on as a guest (guest orders, a guest cart) while it thinks it is the buyer."""
@@ -188,9 +160,6 @@ class OAuth2Authentication(oauth2_drf.OAuth2Authentication):
         match = request.resolver_match
         if found and request.method not in APP_ROUTES.get(match.route if match else "", ()):
             raise exceptions.PermissionDenied("AI apps can't do this. The buyer can do it on the Haat site.")
-        if found:
-            # On DRF's request only (what Cart reads), so the cookie session and its Set-Cookie stay untouched.
-            request.session = AiCartSession(found[0])
         return found
 
 

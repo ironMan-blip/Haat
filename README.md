@@ -89,8 +89,29 @@ It never touches the database; each tool is a few calls to `/api`.
 cd mcp-server
 uv venv --python 3.15 .venv && uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python -m haat_mcp                  # http://127.0.0.1:8100/mcp (env vars: see .env.example)
-claude mcp add --transport http haat http://127.0.0.1:8100/mcp   # then /mcp in Claude Code to sign in
+# Name it anything but "haat": Claude Code signs up as "Claude Code (<name>)", and apps can't use the shop's name.
+claude mcp add --transport http shop http://127.0.0.1:8100/mcp   # then /mcp in Claude Code to sign in
 ```
+
+#### Connect an AI app
+
+Any MCP app that speaks Streamable HTTP with OAuth (dynamic client registration + PKCE) works. Point it at
+`http://127.0.0.1:8100/mcp` (in production, `MCP_RESOURCE_URL`); on first use it opens the browser to sign in.
+Name the server anything but "haat" (see above).
+
+| App | Add the server | Sign in |
+| --- | --- | --- |
+| Claude Code | `claude mcp add --transport http shop http://127.0.0.1:8100/mcp` | `/mcp` → shop → Authenticate |
+| Codex CLI | `codex mcp add shop --url http://127.0.0.1:8100/mcp` | `codex mcp login shop` |
+| Gemini CLI | `~/.gemini/settings.json`: `{"mcpServers": {"shop": {"httpUrl": "http://127.0.0.1:8100/mcp"}}}` | `/mcp auth shop` |
+| VS Code (Copilot) | `.vscode/mcp.json`: `{"servers": {"shop": {"type": "http", "url": "http://127.0.0.1:8100/mcp"}}}` | Start the server in the file; accept the auth prompt |
+| stdio-only apps | `{"mcpServers": {"shop": {"command": "npx", "args": ["mcp-remote", "http://127.0.0.1:8100/mcp"]}}}` | the bridge opens the browser on first run |
+| claude.ai / Claude Desktop | Settings → Connectors → Add custom connector, with the server's public `https://…/mcp` | Connect |
+
+- claude.ai and Claude Desktop connect from Anthropic's cloud, so they need the deployed server (public HTTPS,
+  `MCP_HOST` not limited to `127.0.0.1`); a local `127.0.0.1` server is unreachable for them.
+- Apps must send the buyer back to an `http(s)` address (a loopback port or an https page). Apps that use their
+  own scheme, such as Cursor (`cursor://…`), are refused at registration (DOT's `ALLOWED_REDIRECT_URI_SCHEMES`).
 
 - **Login once, required.** Every request needs a token, so even listing the tools does. On first connect the
   app opens the browser: the buyer logs in on the site (or signs up), then allows the app on `/connect`.
@@ -98,7 +119,7 @@ claude mcp add --transport http haat http://127.0.0.1:8100/mcp   # then /mcp in 
   never expire). The app stays signed in until the buyer changes their password or the app's tokens are
   deleted in admin; logging out of the website doesn't sign it out.
 - **App down:** every tool answers "The Haat app is not reachable at …" instead of failing.
-- AI carts are one per buyer, apart from the website cart, and live in the app's session table under a key only the server knows (`shop.auth.AiCartSession`). The MCP server stores nothing, so a restart keeps them.
+- One cart per account: the website (signed in) and AI apps share it. It lives in the app's session table under a key only the server knows (`shop.cart.AccountCart`), and a guest's cart joins it on login. The MCP server stores nothing, so a restart keeps it.
 
 | Tool | Does | API calls |
 | --- | --- | --- |

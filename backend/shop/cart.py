@@ -1,7 +1,11 @@
-"""Cart kept in the Django session, so guests can fill it before they log in."""
+"""Carts: a guest's lives in their cookie session; a signed-in buyer has one cart per account, shared by the
+website and their AI apps, and a guest cart joins it on login."""
 from urllib.parse import parse_qsl
 
 from django.conf import settings
+from django.contrib.sessions.backends import db as db_sessions  # SESSION_ENGINE; AccountCart builds on it
+from django.contrib.sessions.backends.base import CreateError
+from django.utils.crypto import salted_hmac
 from rest_framework import serializers
 
 from .display import cdn, items, taka
@@ -56,9 +60,46 @@ def describe(product, variant):
     return f"{product.name} ({variant.label})" if variant else product.name
 
 
+class AccountCart(db_sessions.SessionStore):
+    """A buyer's one cart, kept in the session table under a key only the server can work out, so every device
+    and AI app signed in to the account sees the same cart, and the MCP server holds no cookie to lose or leak.
+    Saved on every write, because SessionMiddleware only saves the cookie session; never sent out as a cookie."""
+    key_salt = "django.contrib.sessions.AiCartSession"  # Django salts by class name; this keeps carts saved before the rename
+
+    def __init__(self, user):
+        self.key = salted_hmac("shop.ai-cart", str(user.pk)).hexdigest()[:32]  # old salt keeps existing AI carts
+        super().__init__(session_key=self.key)
+
+    def load(self):
+        data = super().load()
+        self._session_key = self.key  # a missing or expired row starts an empty cart under the same key
+        return data
+
+    def save(self, must_create=False):
+        try:
+            super().save(must_create=must_create or not self.exists(self.key))
+        except CreateError:  # a parallel request made the row first
+            super().save()
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.save()
+
+
+def join_guest_cart(request, user):
+    """On login or sign-up, what this browser put in its cart as a guest moves into the account's cart."""
+    guest = request.session.pop(KEY, {})
+    if guest:
+        store = AccountCart(user)
+        mine = store.get(KEY, {})
+        for key, qty in guest.items():
+            mine[key] = mine.get(key, 0) + qty  # Cart.lines caps quantities at stock on the next read
+        store[KEY] = dict(list(mine.items())[:MAX_LINES])  # the account's own lines come first
+
+
 class Cart:
     def __init__(self, request):
-        self.session = request.session
+        self.session = AccountCart(request.user) if request.user.is_authenticated else request.session
         self.items = self.session.get(KEY, {})  # {line_key: qty}; see line_key
         self.notes = []  # what the cart changed on its own, shown to the buyer
 
