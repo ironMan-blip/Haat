@@ -2,14 +2,16 @@ from collections.abc import Mapping
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
+from oauth2_provider.models import AccessToken
 from rest_framework import generics
 from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.exceptions import Throttled, ValidationError
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from ..auth import (AnonThrottle, CsrfProtected, ScopedThrottle, UserThrottle, issue_token, locked_out,
+from ..auth import (AnonThrottle, CsrfProtected, ScopedThrottle, UserThrottle, email_username, issue_token, locked_out,
                     login_fail_keys, record_login_failure, safe_next)
 from ..serializers import RegisterSerializer
 from .checkout import claim_guest_orders
@@ -18,7 +20,8 @@ from .checkout import claim_guest_orders
 def signed_in(request, user, status=200):
     """Shared end of login and sign-up: move this session's guest orders over and hand out the token."""
     claim_guest_orders(request, user)
-    return Response({"token": issue_token(user).key, "username": user.username, "next": safe_next(request)},
+    return Response({"token": issue_token(user).key, "username": user.username, "greeting": f"Hi, {user.username}",
+                     "next": safe_next(request)},
                     status=status)
 
 
@@ -31,9 +34,8 @@ class Login(ObtainAuthToken):
         username = data.get("username") if isinstance(data, Mapping) else None
         # "username" may hold an email; a real username that looks like one still wins.
         if isinstance(username, str) and "@" in username and not User.objects.filter(username__iexact=username.strip()).exists():
-            user = User.objects.filter(email__iexact=username.strip()).first()
-            if user:
-                data["username"] = username = user.username  # same lockout counter as logging in by name
+            if found := email_username(username):
+                data["username"] = username = found  # same lockout counter as logging in by name
         keys = login_fail_keys(username, request)  # the admin login counts into the same per-user counter
         if locked_out(keys):
             raise Throttled(detail="Too many failed logins for this account. Try again in 15 minutes.")
@@ -73,3 +75,15 @@ def logout(request):
         Token.objects.filter(key=key).delete()
     request.session.flush()
     return Response(status=204)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def me(request):
+    """Who the token belongs to. The MCP server asks this to check an AI app's token before every request."""
+    body = {"id": request.user.pk, "username": request.user.username}
+    token = request.auth
+    if isinstance(token, AccessToken) and token.application_id:  # an AI app's (admin-made tokens have no app)
+        body |= {"client_id": token.application.client_id, "scopes": token.scope.split(), "resource": token.resource,
+                 "expires": int(token.expires.timestamp())}
+    return Response(body)

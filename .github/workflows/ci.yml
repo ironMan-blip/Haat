@@ -21,6 +21,17 @@ jobs:
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test shop
 
+  mcp-server:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: mcp-server } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.15" }  # the version README sets up for the MCP server
+      - run: pip install -r requirements.txt pip-audit
+      - run: pip-audit -r requirements.txt
+      - run: python -m unittest discover -s tests
+
   frontend:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: frontend } }

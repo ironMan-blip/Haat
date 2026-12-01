@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -32,8 +33,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'rest_framework',
     'rest_framework.authtoken',
-    'django_otp',
-    'django_otp.plugins.otp_totp',  # admin 2FA: authenticator-app codes
+    'oauth2_provider',
     'shop',
 ]
 
@@ -43,7 +43,6 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'django_otp.middleware.OTPMiddleware',  # marks admin sessions that passed 2FA
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -71,6 +70,8 @@ DATABASES = {'default': {
     'PASSWORD': os.environ.get('POSTGRES_PASSWORD', ''),
     'HOST': os.environ.get('POSTGRES_HOST', ''),  # empty = local Unix socket
     'PORT': os.environ.get('POSTGRES_PORT', ''),
+    'CONN_MAX_AGE': 60,  # reuse a worker's connection across requests instead of reconnecting each time
+    'CONN_HEALTH_CHECKS': True,  # drop a connection the server closed before reusing it
 }}
 
 AUTH_PASSWORD_VALIDATORS = [
@@ -78,6 +79,9 @@ AUTH_PASSWORD_VALIDATORS = [
     for v in ['UserAttributeSimilarityValidator', 'MinimumLengthValidator',
               'CommonPasswordValidator', 'NumericPasswordValidator']
 ]
+# `manage.py test` only: the real hasher is slow on purpose, which only slows the suite.
+if sys.argv[1:2] == ['test']:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'Asia/Dhaka'  # a Bangladeshi shop: order dates and "today" in the admin
@@ -107,7 +111,6 @@ LOGGING = {
     },
 }
 
-OTP_TOTP_ISSUER = 'Haat admin'
 
 # Mail carries the links that add a guest order to the account with its email. Dev prints them to the console.
 if DEBUG:
@@ -122,7 +125,8 @@ DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'Haat <no-reply@localh
 
 # Frontend talks to /api via the Vite dev proxy, so no CORS setup needed.
 REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': ['shop.auth.ExpiringTokenAuthentication'],
+    # The site's login tokens ("Token …"), then AI apps' OAuth tokens ("Bearer …", see OAUTH2_PROVIDER)
+    'DEFAULT_AUTHENTICATION_CLASSES': ['shop.auth.ExpiringTokenAuthentication', 'shop.auth.OAuth2Authentication'],
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.AllowAny'],
     'EXCEPTION_HANDLER': 'shop.api.errors.exception_handler',  # adds `message` to every error
     # The browsable HTML API is a dev tool; production speaks JSON only.
@@ -139,7 +143,8 @@ REST_FRAMEWORK = {
     # guest_order: orders without an account, per IP; loose for CGNAT, the per-phone cap is the real limit.
     'DEFAULT_THROTTLE_RATES': {'anon': '120/min', 'user': '300/min', 'auth': '5/min', 'signup': '50/day',
                                'guest_order': '30/hour', 'comment': '20/hour',
-                               'comment_action': '120/hour'},
+                               'comment_action': '120/hour', 'app_register': '60/hour',  # loose for CGNAT; unused apps are pruned after a day
+                               'app_token': '60/min'},
     # Client IP comes from REMOTE_ADDR, so a forged X-Forwarded-For can't dodge throttles.
     # Set to the number of reverse proxies in front of Django when deployed behind one.
     'NUM_PROXIES': int(os.environ.get('DJANGO_NUM_PROXIES', '0')),
@@ -149,13 +154,47 @@ FREE_DELIVERY_MIN = 299  # taka; Cartup-style free delivery threshold
 DELIVERY_FEE = 60
 MAX_PENDING_ORDERS = 5  # per buyer and per phone number; COD orders cost nothing, so this stops stock hoarding
 TOKEN_TTL_DAYS = 30  # API tokens die after this; logging in again issues a fresh one
+
+# AI apps (the MCP server in mcp-server/) sign in over OAuth: the app opens /api/oauth/authorize/, the buyer
+# allows it on the React /connect page, and the app gets tokens for the MCP server, which spends them here.
+MCP_RESOURCE_URL = os.environ.get('MCP_RESOURCE_URL', 'http://127.0.0.1:8100/mcp')
+OAUTH2_PROVIDER = {
+    'SCOPES': {'shop': 'Browse the shop, use your cart and place orders as you'},
+    'DEFAULT_SCOPES': ['shop'],
+    # The buyer signs in once per app: hourly access tokens renew from a refresh token that never expires
+    # (a new one on each use). It dies only on a password change or when the app's tokens are removed in admin.
+    'ACCESS_TOKEN_EXPIRE_SECONDS': 60 * 60,
+    'REFRESH_TOKEN_EXPIRE_SECONDS': None,
+    'ROTATE_REFRESH_TOKEN': True,
+    # A used-up refresh token coming back means it was copied: revoke its whole chain, thief's copy included.
+    'REFRESH_TOKEN_REUSE_PROTECTION': True,
+    'REFRESH_TOKEN_GRACE_PERIOD_SECONDS': 120,  # two refreshes racing must not sign the app out
+    'PKCE_REQUIRED': True,
+    'ALLOW_LOCALHOST_LOOPBACK': True,  # desktop apps take the reply on a random localhost port (RFC 8252)
+    # AI apps register themselves (RFC 7591); /connect shows where the buyer is sent back to, against look-alikes.
+    'DCR_ENABLED': True,
+    'DCR_REGISTRATION_PERMISSION_CLASSES': ('oauth2_provider.dcr.AllowAllDCRPermission',),
+    'RESOURCE_SERVER_TOKEN_RESOURCE_VALIDATOR': 'shop.auth.mcp_audience',
+    # What /.well-known/oauth-authorization-server advertises. AI apps are public clients: no secret, PKCE instead.
+    'OAUTH2_GRANT_TYPES_SUPPORTED': ['authorization_code', 'refresh_token'],
+    'OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED': ['none', 'client_secret_post', 'client_secret_basic'],
+    # RFC 9700: no implicit or password grant, S256 PKCE only, tokens only in the header, stored hashed.
+    'COMPLIANT_BCP_RFC9700_IMPLICIT_GRANT': True,
+    'COMPLIANT_BCP_RFC9700_PASSWORD_GRANT': True,
+    'COMPLIANT_BCP_RFC9700_PKCE_METHOD': True,
+    'COMPLIANT_BCP_RFC9700_ACCESS_TOKEN_TRANSPORT': True,
+    'COMPLIANT_BCP_RFC9700_TOKEN_STORAGE': True,
+}
 # Failed logins, then locked out for LOGIN_LOCKOUT_SECONDS (see shop.auth.login_fail_keys). Counted on
 # the API and admin logins together (else the API is a password oracle for admin accounts): per username
 # and IP, per username from anywhere, and per IP on the admin login. Mobile carriers share IPs, so the
 # API login keeps only its per-minute IP throttle, not an IP lockout.
-# Tradeoff: locking a customer out takes failures from ~10 IPs, not one; staff stay at LOGIN_MAX_FAILS.
+# Tradeoff: locking anyone out (staff too) takes failures from ~10 IPs, not one; in return a botnet gets
+# LOGIN_MAX_FAILS_PER_ACCOUNT guesses per lockout window at a staff account.
 LOGIN_MAX_FAILS = 5
 LOGIN_MAX_FAILS_PER_ACCOUNT = 50
 LOGIN_LOCKOUT_SECONDS = 15 * 60
 
 ADMIN_PATH = os.environ.get('DJANGO_ADMIN_PATH', 'admin/')  # use a non-default path in production
+# Admin "View site" link. In dev the shop runs on the Vite server, not on Django's port.
+SITE_URL = os.environ.get('DJANGO_SITE_URL', 'http://localhost:5173/' if DEBUG else '/')

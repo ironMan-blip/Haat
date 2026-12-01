@@ -2,52 +2,75 @@ import logging
 from datetime import timedelta
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
-from django.contrib.auth.admin import UserAdmin
+from django.contrib.admin.forms import AdminAuthenticationForm
+from django.contrib.auth.admin import GroupAdmin, UserAdmin
 from django.contrib.auth.forms import AdminUserCreationForm, UserChangeForm
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, User
 from django.core.cache import cache
-from django.core.exceptions import ValidationError
-from django.db import models
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import models, transaction
 from django.db.models import Count, Exists, F, OuterRef, Sum
 from django.db.models.functions import TruncDate
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
-from django_otp.admin import OTPAdminSite
 
-from .auth import client_ident, locked_out, login_fail_keys, record_login_failure
+from .auth import client_ident, email_username, locked_out, login_fail_keys, record_login_failure
 from .display import cdn, taka
+from .staff import StaffViews, grantable, hold, may, outranks, parts
 from .models import COMMENT_PAGE, LOW_STOCK, Category, Comment, Order, OrderItem, Product, ProductImage, ProductOption, ProductVariant, options_error, variant_keys
 
 log = logging.getLogger("shop.security")
 
 
-class HaatAdminSite(OTPAdminSite):
-    """Admin login needs the password and an authenticator-app code (`manage.py admin_totp <user>`),
-    and locks an IP or a username out after repeated failures. DRF throttles don't cover the admin.
-    Tradeoff: anyone who knows an admin username can lock it out for a while; the hidden path limits that."""
+class EmailLoginForm(AdminAuthenticationForm):
+    """Admin login by email and password. The field keeps the name "username" so Django's login view works."""
+    username = forms.EmailField(label="Email", max_length=254, widget=forms.EmailInput(attrs={"autofocus": True}))
+    error_messages = {**AdminAuthenticationForm.error_messages,
+                      "invalid_login": "Please enter a correct email and password for a staff account."}
+
+    def clean_username(self):
+        return email_username(self.cleaned_data["username"])  # "" for an unknown email: the login fails
+
+
+class HaatAdminSite(admin.AdminSite):
+    """Admin login (by email) locks an IP or an account out after repeated failures. DRF throttles don't
+    cover the admin. Tradeoff: anyone who knows a staff email can lock it out for a while; the hidden path limits that."""
+
+    login_form = EmailLoginForm
 
     def login(self, request, extra_context=None):
         if request.method != "POST":
             return super().login(request, extra_context)
-        username = request.POST.get("username", "")[:150]
+        email = request.POST.get("username", "")[:254]
+        username = email_username(email)  # the account's counter, shared with the API login
         ip = client_ident(request)
-        keys = login_fail_keys(username, request, ip_lock=True)  # user counters shared with the API login
+        keys = login_fail_keys(username, request, ip_lock=True)
         if locked_out(keys):
-            log.warning("admin login locked out: ip=%s username=%r", ip, username)
+            log.warning("admin login locked out: ip=%s email=%r", ip, email)
             return HttpResponse("Too many failed logins. Try again later.", status=429, content_type="text/plain")
         response = super().login(request, extra_context)
         if response.status_code == 302:  # logged in
             cache.delete_many(login_fail_keys(username, request))  # the IP counter stays: other names it guessed
         else:
-            log.warning("admin login failed: ip=%s username=%r", ip, username)
+            log.warning("admin login failed: ip=%s email=%r", ip, email)
             record_login_failure(keys)
         return response
 
+    def get_urls(self):
+        return StaffViews(self).urls() + super().get_urls()  # before the catch-all app URLs
+
     index_template = "admin/haat_index.html"  # own name: shop's templates load after django.contrib.admin's
     site_header = site_title = "Haat admin"
+    site_url = settings.SITE_URL
     index_title = "Dashboard"
+
+    def password_change(self, request, extra_context=None):
+        if request.user.is_superuser:  # the owner's password is set from .env: `manage.py sync_owner --reset-password`
+            raise PermissionDenied
+        return super().password_change(request, extra_context)
 
     def index(self, request, extra_context=None):
         now = timezone.localtime()
@@ -152,7 +175,27 @@ class StockFilter(admin.SimpleListFilter):
                 "in": queryset.filter(stock__gte=LOW_STOCK)}.get(self.value(), queryset)
 
 
-class ProductImageInline(admin.TabularInline):
+class PartInline(admin.TabularInline):
+    """An inline whose rights follow its parent's permissions, not its own model's (those are never handed out):
+    seen by whoever sees the parent, edited by whoever may add the parent or holds one of `parts` of changing it."""
+    parts = ()
+
+    def parent(self):
+        return self.parent_model._meta.model_name
+
+    def has_view_permission(self, request, obj=None):
+        m = self.parent()
+        return request.user.has_perm(f"shop.view_{m}") or may(request.user, m, *parts(self.parent_model))
+
+    def has_change_permission(self, request, obj=None):
+        return (obj is None and request.user.has_perm(f"shop.add_{self.parent()}")) or \
+            may(request.user, self.parent(), *self.parts)
+
+    has_add_permission = has_delete_permission = has_change_permission
+
+
+class ProductImageInline(PartInline):
+    parts = ["edit_product_photos"]
     model = ProductImage
     extra = 1
     fields = ["thumb", "url", "position"]
@@ -184,7 +227,8 @@ class OptionFormSet(forms.BaseInlineFormSet):
                 "and the product's price.")
 
 
-class ProductOptionInline(admin.TabularInline):
+class ProductOptionInline(PartInline):
+    parts = ["edit_product_options"]
     model = ProductOption
     formset = OptionFormSet
     extra = 1
@@ -200,8 +244,9 @@ def stock_field(field, db_field):
     return field
 
 
-class ProductVariantInline(admin.TabularInline):
+class ProductVariantInline(PartInline):
     """Every combination of the options above, made on save; staff set each one's stock and price here."""
+    parts = ["edit_product_price", "edit_product_stock"]
     model = ProductVariant
     extra = 0
     can_delete = False  # change the options instead: combinations follow them
@@ -212,6 +257,9 @@ class ProductVariantInline(admin.TabularInline):
     def has_add_permission(self, request, obj=None):
         return False
 
+    def get_readonly_fields(self, request, obj=None):
+        return [*self.readonly_fields, *ProductAdmin.locked(request.user, ["price", "stock"])]
+
     def formfield_for_dbfield(self, db_field, request, **kwargs):
         return stock_field(super().formfield_for_dbfield(db_field, request, **kwargs), db_field)
 
@@ -220,9 +268,10 @@ class ProductVariantInline(admin.TabularInline):
         return obj.label
 
 
-class CommentInline(admin.TabularInline):
+class CommentInline(PartInline):
     """Customers' comments on this product, newest first. Staff fix or remove abuse; deleting a comment
     also deletes its replies. Comments are written by customers, so staff can't add them here."""
+    parts = ["edit_product_comments"]
     model = Comment
     fk_name = "product"
     extra = 0
@@ -254,6 +303,9 @@ class CommentInline(admin.TabularInline):
 
     def has_add_permission(self, request, obj=None):
         return False
+
+    def has_delete_permission(self, request, obj=None):  # editing and deleting comments are given apart
+        return may(request.user, "product", "delete_product_comments")
 
     @admin.display(description="Reply to")
     def reply_to(self, obj):
@@ -303,10 +355,29 @@ class ProductAdmin(admin.ModelAdmin):
             '<a class="haat-original" href="{}" target="_blank" rel="noopener"{}>Open full size</a>',
             cdn(obj.image, 600), obj.image, "" if obj.image else " hidden")
 
+    # Which fields each part of "change product" unlocks. Adding a product needs none of them.
+    PART_FIELDS = {"edit_product_name": ["name", "slug"], "edit_product_category": ["category"],
+                   "edit_product_description": ["description"], "edit_product_photos": ["image"],
+                   "edit_product_price": ["price"], "edit_product_discount": ["original_price"],
+                   "edit_product_stock": ["stock"], "edit_product_reviews": ["rating", "reviews"]}
+
+    @classmethod
+    def locked(cls, user, fields=None):
+        """The fields (of `fields`, else all part fields) that `user` may not change on an existing product."""
+        out = [f for part, fs in cls.PART_FIELDS.items() if not may(user, "product", part) for f in fs]
+        return [f for f in out if fields is None or f in fields]
+
+    def has_change_permission(self, request, obj=None):
+        return may(request.user, "product", *parts(Product))
+
     def get_readonly_fields(self, request, obj=None):
         # With options, stock is the total of the combinations below; Product.clean() guards the list page too.
         has_variants = obj is not None and obj.variants.exists()
-        return [*self.readonly_fields, "stock"] if has_variants else self.readonly_fields
+        ro = [*self.readonly_fields, *(self.locked(request.user) if obj else [])]
+        return [*ro, "stock"] if has_variants and "stock" not in ro else ro
+
+    def get_prepopulated_fields(self, request, obj=None):
+        return {} if obj and "slug" in self.locked(request.user) else self.prepopulated_fields
 
     def get_queryset(self, request):
         return super().get_queryset(request).annotate(has_variants=Exists(ProductVariant.objects.filter(product=OuterRef("pk"))))
@@ -318,6 +389,9 @@ class ProductAdmin(admin.ModelAdmin):
                 # A stale stock number from the list page would fail Product.clean() or overwrite a sale.
                 if getattr(self.instance, "has_variants", False):
                     self.fields["stock"].disabled = True
+                for f in locked:  # list-page columns this person's parts don't cover
+                    self.fields[f].disabled = True
+        locked = self.locked(request.user, self.list_editable)
         return Form
 
     def formfield_for_dbfield(self, db_field, request, **kwargs):
@@ -356,29 +430,71 @@ class ProductAdmin(admin.ModelAdmin):
         return badge(obj.stock_label, obj.stock_level)
 
 
-class OrderItemInline(admin.TabularInline):
-    # Items are what the buyer ordered and what stock was taken for: never edited, added or removed.
+OVERRIDE_WARNING = ("Owner only. This changes your shop's records: totals, stock and order history may stop matching "
+                    "what really happened. Stock is not taken or put back for these edits.")
+CONFIRM = "confirm_override"
+
+
+class OwnerItemFormSet(forms.BaseInlineFormSet):
+    def clean(self):
+        super().clean()
+        if self.has_changed() and not self.data.get(CONFIRM):
+            raise ValidationError("Changing an order's items needs the \"I understand\" tick at the bottom.")
+
+
+class OrderItemInline(PartInline):
+    # Items are what the buyer ordered and what stock was taken for: only the owner edits them, after a warning.
     model = OrderItem
     extra = 0
-    can_delete = False
     fields = ["product", "name", "options", "price", "quantity", "line_total"]
-    readonly_fields = fields
 
     @admin.display(description="Line total")
     def line_total(self, obj):
-        return taka(obj.price * obj.quantity)
+        return taka(obj.price * obj.quantity) if obj.pk else "-"
+
+    def get_formset(self, request, obj=None, **kwargs):
+        if request.user.is_superuser:
+            kwargs["formset"] = OwnerItemFormSet
+        return super().get_formset(request, obj, **kwargs)
+
+    def get_readonly_fields(self, request, obj=None):
+        return ["line_total"] if request.user.is_superuser else self.fields
 
     def has_add_permission(self, request, obj=None):
-        return False
+        return request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+
+class OwnerOrderForm(forms.ModelForm):
+    """The owner may break the order rules (add, edit money, reopen), but only after ticking the warning."""
+    confirm_override = forms.BooleanField(required=False, label="I understand, do it anyway")
+    PROTECTED = ["user", "payment", "subtotal", "delivery_fee", "total"]
+
+    def clean(self):
+        data = super().clean()
+        was = Order.objects.filter(pk=self.instance.pk).values_list("status", flat=True).first() if self.instance.pk else None
+        breaks_status = bool(Order(status=data.get("status")).refusal(was))
+        if (not self.instance.pk or breaks_status or set(self.PROTECTED) & set(self.changed_data)) \
+                and not data.get(CONFIRM):
+            raise ValidationError("This breaks the order rules. Read the warning at the bottom, tick \"I understand\" "
+                                  "and save again.")
+        self.instance.override = breaks_status  # read by Order.clean() and Order.save()
+        return data
 
 
 def set_status(status):
     """Bulk action. Saves each order one by one so Order.save() puts cancelled stock back."""
 
-    @admin.action(description=f"Mark selected orders {status}", permissions=["change"])
+    @admin.action(description=f"Mark selected orders {status}",
+                  permissions=[{"shipped": "ship", "cancelled": "cancel", "delivered": "deliver"}.get(status, "owner")])
     def action(modeladmin, request, queryset):
         done, refused = 0, []
         for order in queryset.exclude(status=status):
+            if not request.user.is_superuser and order.status not in OrderAdmin.STAFF_FROM[status]:
+                refused.append(str(order))
+                continue
             order.status = status
             try:
                 order.save(update_fields=["status"])
@@ -447,11 +563,78 @@ class OrderAdmin(admin.ModelAdmin):
     def status_badge(self, obj):
         return badge(obj.get_status_display(), obj.status)
 
+    # Orders come from checkout, which checks stock and prices, and deleting one loses its history: staff cancel
+    # instead. The owner may do both, behind a warning.
     def has_add_permission(self, request):
-        return False  # orders come from checkout, which checks stock and prices
+        return request.user.is_superuser
 
     def has_delete_permission(self, request, obj=None):
-        return False  # deleting would lose the stock it took; cancel instead, which puts it back
+        return request.user.is_superuser
+
+    CONTACT, ADDRESS = ["full_name", "phone", "email"], ["address", "city"]
+    # The statuses staff may move an order from, per target: only forward, so shipping a delivered order or
+    # cancelling one can't undo someone else's work. The owner is held only by Order.refusal().
+    STAFF_FROM = {"shipped": {"pending"}, "delivered": {"pending", "shipped"}, "cancelled": {"pending", "shipped"}}
+
+    def has_change_permission(self, request, obj=None):
+        return may(request.user, "order", *parts(Order))
+
+    def has_ship_permission(self, request):  # read by the bulk actions
+        return may(request.user, "order", "mark_order_shipped")
+
+    def has_deliver_permission(self, request):
+        return may(request.user, "order", "mark_order_delivered")
+
+    def has_cancel_permission(self, request):
+        return may(request.user, "order", "cancel_order")
+
+    def has_owner_permission(self, request):  # moving an order back to pending: only the owner may undo work
+        return request.user.is_superuser
+
+    def statuses(self, request):
+        """The statuses this person may move an order to."""
+        return {s for s, ok in [("shipped", self.has_ship_permission), ("delivered", self.has_deliver_permission),
+                                ("cancelled", self.has_cancel_permission)] if ok(request)}
+
+    def get_readonly_fields(self, request, obj=None):
+        if request.user.is_superuser:
+            return ["progress", "created"]
+        return [*self.readonly_fields, *([] if self.statuses(request) else ["status"]),
+                *([] if may(request.user, "order", "edit_order_contact") else self.CONTACT),
+                *([] if may(request.user, "order", "edit_order_address") else self.ADDRESS)]
+
+    def get_form(self, request, obj=None, **kwargs):
+        if request.user.is_superuser:
+            kwargs["form"] = OwnerOrderForm
+        form = super().get_form(request, obj, **kwargs)
+        if request.user.is_superuser or "status" not in form.base_fields:
+            return form
+        allowed, came_from = self.statuses(request), self.STAFF_FROM
+
+        class StaffForm(form):  # the status list offers only moves this person may make; posting another is refused
+            def __init__(self, *args, **kw):
+                super().__init__(*args, **kw)
+                now = self.instance.status
+                self.fields["status"].choices = [(k, label) for k, label in Order.STATUS
+                                                 if k == now or (k in allowed and now in came_from[k])]
+        return StaffForm
+
+    def get_fieldsets(self, request, obj=None):
+        if not request.user.is_superuser:
+            return self.fieldsets
+        return [*self.fieldsets, ("Owner override", {"fields": [CONFIRM], "classes": ["haat-danger"],
+                                                     "description": OVERRIDE_WARNING})]
+
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            if obj.status == "pending":  # its goods are still here: put them back on sale, as cancelling does
+                obj.status = "cancelled"
+                obj.save(update_fields=["status"])
+            obj.delete()
+
+    def delete_queryset(self, request, queryset):
+        for order in queryset:
+            self.delete_model(request, order)
 
 
 class OrderInline(admin.TabularInline):
@@ -498,7 +681,8 @@ class HaatUserCreationForm(AdminUserCreationForm):
 class HaatUserChangeForm(UserChangeForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["email"].required = True  # older accounts without one get it filled on next edit
+        if "email" in self.fields:  # absent on view-only pages (e.g. staff opening the owner's account)
+            self.fields["email"].required = True  # older accounts without one get it filled on next edit
 
     clean_email = clean_unique_email
 
@@ -523,6 +707,63 @@ class HaatUserAdmin(UserAdmin):
     def order_count(self, obj):
         return obj.n
 
+    # Who may change whom: see shop/staff.py. The owner is set only from .env (manage.py sync_owner).
+    def get_fieldsets(self, request, obj=None):
+        hidden = {"is_superuser", "password"} if obj and obj.is_superuser else {"is_superuser"}  # owner: .env only
+        return [(name, {**opts, "fields": [f for f in opts["fields"] if f not in hidden]})
+                for name, opts in super().get_fieldsets(request, obj)]
 
+    def user_change_password(self, request, id, form_url=""):
+        if User.objects.filter(pk=id, is_superuser=True).exists():  # the owner's password is set from .env only
+            raise PermissionDenied
+        return super().user_change_password(request, id, form_url)
+
+    def get_readonly_fields(self, request, obj=None):
+        ro = [*super().get_readonly_fields(request, obj), "is_staff"]  # only the Staff page lets someone into the admin
+        if obj and (obj == request.user or obj.is_superuser):  # nobody changes their own access, nor the owner's
+            ro += ["is_active", "groups", "user_permissions"]
+        return ro
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and (obj is None or outranks(request.user, obj))
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and (
+            obj is None or (not obj.is_superuser and obj != request.user and outranks(request.user, obj)))
+
+    def delete_queryset(self, request, queryset):
+        allowed = [u.pk for u in queryset if self.has_delete_permission(request, u)]
+        if skipped := queryset.exclude(pk__in=allowed).count():
+            self.message_user(request, f"Skipped {skipped} account(s) you can't delete: the owner, yourself, or "
+                                       "someone with permissions you don't have.", messages.WARNING)
+        super().delete_queryset(request, queryset.filter(pk__in=allowed))
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == "user_permissions":
+            kwargs["queryset"] = grantable(request.user)
+        elif db_field.name == "groups":
+            kwargs["queryset"] = Group.objects.filter(
+                pk__in=[g.pk for g in Group.objects.prefetch_related("permissions__content_type")
+                        if hold(request.user, g.permissions.all())])
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
+
+
+class HaatGroupAdmin(GroupAdmin):
+    """Staff can only put permissions they hold into a group, and only change groups that hold nothing more."""
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and (obj is None or hold(request.user, obj.permissions.all()))
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and (obj is None or hold(request.user, obj.permissions.all()))
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == "permissions":
+            kwargs["queryset"] = grantable(request.user)
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
+
+
+admin.site.unregister(Group)
+admin.site.register(Group, HaatGroupAdmin)
 admin.site.unregister(User)  # swap Django's stock user admin for the one above with orders
 admin.site.register(User, HaatUserAdmin)

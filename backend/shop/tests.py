@@ -1,20 +1,22 @@
+import base64
+import hashlib
 import io
 from datetime import timedelta
 from unittest import mock
 
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, Permission, User
 from django.core import mail
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.management import CommandError, call_command
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from django.db.migrations.executor import MigrationExecutor
 from django.conf import settings
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
-from django_otp.oath import TOTP
-from django_otp.plugins.otp_totp.models import TOTPDevice
+from oauth2_provider.models import AccessToken, RefreshToken, get_application_model
 from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient, APITestCase
@@ -22,7 +24,7 @@ from rest_framework.test import APIClient, APITestCase
 from .admin import change
 from .cart import MAX_LINES
 from .display import cdn, day, num, taka
-from .models import Category, Comment, Order, Product, ProductImage, ProductVariant
+from .models import Category, Comment, Order, Product, ProductImage, ProductVariant, StaffInvite
 from .serializers import RegisterSerializer
 from .api.accounts import SignupThrottle
 from .auth import CommentActionThrottle, GuestOrderThrottle, ScopedThrottle
@@ -463,6 +465,11 @@ class ShopApiTests(APITestCase):
         self.assertEqual(p["discount_label"], "25% off")
         self.assertTrue(o["meta_line"].startswith(day(Order.objects.get(pk=o["id"]).created) + " · "))
         self.assertEqual(self.client.get("/api/home/").data["wall"][0][0].keys(), {"tag", "field"})
+        self.assertEqual((p["add_label"], c["lines"][0]["qty_label"], c["lines"][0]["remove_label"]),
+                         ("Add Phone to cart", "Quantity of Case", "Remove Case"))
+        deals = self.client.get("/api/home/").data["deals"]
+        self.assertEqual([d["big"] for d in deals], [i % 7 == 0 for i in range(len(deals))])
+        self.assertEqual(self.client.get("/api/config/").data["text"]["cart"]["title"], "Your cart")
 
     def test_comments_need_login_to_post_but_anyone_reads(self):
         url = "/api/products/phone/comments/"
@@ -504,6 +511,9 @@ class ShopApiTests(APITestCase):
         self.assertEqual(APIClient().post(f"/api/comments/{top}/like/").status_code, 401)
         t = karim.get(url).data["results"][0]
         self.assertEqual((t["text"], t["edited_label"], t["liked"], t["mine"]), ("Battery life?", "edited", True, False))
+        # The server says where a reply button goes: signed in, top-level only.
+        self.assertEqual((t["can_reply"], t["replies"][0]["can_reply"]), (True, False))
+        self.assertFalse(APIClient().get(url).data["results"][0]["can_reply"])
         self.assertEqual([(r["text"], r["mine"]) for r in t["replies"]], [("Lasts a day", True)])
         gone = self.client.delete(f"/api/comments/{top}/").data  # has a reply: placeholder
         self.assertEqual((gone["removed"], gone["comment"]["deleted"]), ([], True))
@@ -578,11 +588,16 @@ class SecurityTests(APITestCase):
         self.assertEqual(self.login("pass-1234-word", "10.0.0.1").status_code, 429)
         self.assertEqual(self.login("pass-1234-word", "10.0.1.1").status_code, 200)  # the owner, elsewhere
 
-    def test_staff_lock_after_few_failures_from_anywhere(self):
+    @mock.patch.dict(ScopedThrottle.THROTTLE_RATES, {"auth": "100/min"})  # only the lockout may refuse here
+    def test_a_few_failures_from_anywhere_cannot_lock_staff_out(self):
+        # Anyone who knows a staff email could otherwise keep the owner out of the admin for good.
         User.objects.filter(pk=self.user.pk).update(is_staff=True)
         for i in range(settings.LOGIN_MAX_FAILS):
             self.login("wrong", f"10.0.0.{i}")
-        self.assertEqual(self.login("pass-1234-word", "10.0.1.1").status_code, 429)
+        self.assertEqual(self.login("pass-1234-word", "10.0.1.1").status_code, 200)
+        for _ in range(settings.LOGIN_MAX_FAILS):
+            self.login("wrong", "10.0.2.1")
+        self.assertEqual(self.login("pass-1234-word", "10.0.2.1").status_code, 429)  # one IP guessing still stops
 
     def test_successful_login_resets_the_failure_count(self):
         for i in range(4):
@@ -709,58 +724,39 @@ class SecurityTests(APITestCase):
 class AdminSecurityTests(TestCase):
     def setUp(self):
         cache.clear()
-        self.admin = User.objects.create_superuser("boss", password="pass-1234-word")
-        call_command("admin_totp", "boss", stdout=io.StringIO())
-        self.device = TOTPDevice.objects.get(user=self.admin)
+        self.admin = User.objects.create_superuser("boss", "boss@x.com", password="pass-1234-word")
 
-    def login(self, password="pass-1234-word", code=None):
-        return self.client.post("/admin/login/", {"username": "boss", "password": password, "otp_token": code or "",
-                                                  "otp_device": self.device.persistent_id})
+    def login(self, password="pass-1234-word", email="Boss@X.com"):
+        return self.client.post("/admin/login/", {"username": email, "password": password})
 
-    def code(self):
-        d = self.device
-        return format(TOTP(d.bin_key, d.step, d.t0, d.digits).token(), f"0{d.digits}d")
+    def test_admin_logs_in_with_email_and_password(self):
+        self.assertEqual(self.login(password="wrong").status_code, 200)
+        self.assertEqual(self.login().status_code, 302)
 
-    def test_admin_needs_authenticator_code(self):
-        self.assertEqual(self.login().status_code, 200)  # password alone: form shown again
-        self.assertEqual(self.login(code=self.code()).status_code, 302)
+    def test_admin_login_refuses_a_username(self):
+        self.assertEqual(self.login(email="boss").status_code, 200)
+        self.assertEqual(self.login(email="nobody@x.com").status_code, 200)
 
     def test_admin_locks_out_after_failed_logins(self):
         codes = [self.login(password="wrong").status_code for _ in range(6)]
         self.assertEqual(codes, [200] * 5 + [429])
-        self.assertEqual(self.login(code=self.code()).status_code, 429)  # even the right password waits
+        self.assertEqual(self.login().status_code, 429)  # even the right password waits
 
     def test_api_login_cannot_guess_admin_passwords_past_the_lockout(self):
         api = APIClient()
-        for i in range(5):
-            api.post("/api/auth/login/", {"username": "boss", "password": "wrong"}, REMOTE_ADDR=f"10.0.0.{i}")
-        self.assertEqual(self.login(code=self.code()).status_code, 429)  # admin login shares the count
+        for i in range(settings.LOGIN_MAX_FAILS_PER_ACCOUNT):  # many IPs, so only the per-account count trips
+            api.post("/api/auth/login/", {"username": "boss", "password": "wrong"}, REMOTE_ADDR=f"10.0.{i // 250}.{i % 250}")
+        self.assertEqual(self.login().status_code, 429)  # admin login shares the count
         r = api.post("/api/auth/login/", {"username": "boss", "password": "pass-1234-word"}, REMOTE_ADDR="10.0.1.1")
         self.assertEqual(r.status_code, 429)  # no oracle: the right password isn't confirmed either
 
-    def test_orders_cannot_be_deleted_in_admin(self):
-        self.login(code=self.code())
-        o = Order.objects.create(user=self.admin, full_name="X", phone="01712345678", address="A", city="Dhaka",
-                                 subtotal=100, delivery_fee=60, total=160)
-        self.assertEqual(self.client.post(f"/admin/shop/order/{o.pk}/delete/", {"post": "yes"}).status_code, 403)
-        self.assertTrue(Order.objects.filter(pk=o.pk).exists())
-
-    def test_admin_totp_refuses_to_replace_a_device_silently(self):
-        with self.assertRaises(CommandError):
-            call_command("admin_totp", "boss", stdout=io.StringIO())
-        call_command("admin_totp", "boss", "--reset", stdout=io.StringIO())
-        self.assertNotEqual(TOTPDevice.objects.get(user=self.admin).key, self.device.key)
 
 
 class AdminPanelTests(TestCase):
     def setUp(self):
         self.admin = User.objects.create_superuser("boss", password="pass-1234-word")
         cache.clear()
-        call_command("admin_totp", "boss", stdout=io.StringIO())
-        d = TOTPDevice.objects.get(user=self.admin)
-        code = format(TOTP(d.bin_key, d.step, d.t0, d.digits).token(), f"0{d.digits}d")
-        self.client.post("/admin/login/", {"username": "boss", "password": "pass-1234-word", "otp_token": code,
-                                           "otp_device": d.persistent_id})
+        admin_login(self.client, self.admin)
         self.get, self.post = self.client.get, self.client.post
         cat = Category.objects.create(name="Mobiles", slug="mobiles")
         self.phone = Product.objects.create(category=cat, name="Phone", slug="phone", price=100,
@@ -961,7 +957,11 @@ class AdminPanelTests(TestCase):
         self.phone.refresh_from_db()
         self.assertEqual((self.order.status, self.phone.stock), ("cancelled", 4))
 
-    def test_order_money_is_read_only(self):
+    def test_order_money_is_read_only_for_staff(self):
+        clerk = User.objects.create_user("clerk", "c@x.com", "pass-1234-word", is_staff=True)
+        clerk.user_permissions.set([perm("shop.view_order"), perm("shop.change_order")])
+        self.client.logout()
+        admin_login(self.client, clerk)
         self.post(f"/admin/shop/order/{self.order.pk}/change/",
                   {**ADDR, "status": "shipped", "total": 1, "items-TOTAL_FORMS": 1, "items-INITIAL_FORMS": 1,
                    "items-0-id": self.order.items.get().pk, "items-0-order": self.order.pk})
@@ -1180,3 +1180,708 @@ class GuestCheckoutTests(APITestCase):
         self.assertIn(f"guest order id={r.data['id']}", logs.output[0])
         self.assertNotIn(ADDR["phone"], logs.output[0])
         self.assertNotIn(ADDR["address"], logs.output[0])
+
+
+def admin_login(client, user, password="pass-1234-word"):
+    """Logs `user` in to the admin with their email and password, giving them an email if needed."""
+    if not user.email:
+        user.email = f"{user.username}@test.local"
+        user.save(update_fields=["email"])
+    r = client.post("/admin/login/", {"username": user.email, "password": password})
+    assert r.status_code == 302, "admin login failed"
+
+
+def perm(code):
+    app, codename = code.split(".")
+    return Permission.objects.get(content_type__app_label=app, codename=codename)
+
+
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class OwnerAndStaffTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.owner = User.objects.create_superuser("boss", "boss@x.com", "pass-1234-word")
+        self.clerk = User.objects.create_user("clerk", "clerk@x.com", "pass-1234-word", is_staff=True)
+        self.clerk.user_permissions.set([perm("shop.view_order"), perm("shop.change_order"),
+                                         perm("auth.view_user"), perm("auth.change_user")])
+        self.order = Order.objects.create(user=None, subtotal=100, delivery_fee=60, total=160, **ADDR)
+
+    def as_owner(self):
+        admin_login(self.client, self.owner)
+
+    def as_clerk(self):
+        admin_login(self.client, self.clerk)
+
+    # The one owner
+
+    def test_staff_can_open_the_owners_account_read_only(self):
+        self.as_clerk()
+        r = self.client.get(f"/admin/auth/user/{self.owner.pk}/change/")
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("email", r.context["adminform"].form.fields)
+
+    def test_owner_password_cannot_be_changed_on_the_site(self):
+        self.as_owner()
+        self.assertNotContains(self.client.get("/admin/"), "/admin/password_change/")
+        self.assertEqual(self.client.get("/admin/password_change/").status_code, 403)
+        self.assertEqual(self.client.get(f"/admin/auth/user/{self.owner.pk}/password/").status_code, 403)
+        self.assertNotContains(self.client.get(f"/admin/auth/user/{self.owner.pk}/change/"), "../password/")
+        self.assertContains(self.client.get(f"/admin/auth/user/{self.clerk.pk}/change/"), "../password/")
+        self.assertEqual(self.client.get(f"/admin/auth/user/{self.clerk.pk}/password/").status_code, 200)
+        self.as_clerk()  # staff keep their own change-password page
+        self.assertEqual(self.client.get("/admin/password_change/").status_code, 200)
+
+    def test_only_one_owner_can_exist(self):
+        with self.assertRaises(DjangoValidationError):
+            User.objects.create_superuser("second", "s@x.com", "pass-1234-word")
+        self.clerk.is_superuser = True
+        with self.assertRaises(DjangoValidationError):
+            self.clerk.save()
+
+    def test_sync_owner_creates_owner_from_env_and_demotes_the_old_one(self):
+        env = {"OWNER_USERNAME": "rafi", "OWNER_EMAIL": "Rafi@X.com", "OWNER_PASSWORD": "a-long-owner-pass-77"}
+        with mock.patch.dict("os.environ", env):
+            call_command("sync_owner", stdout=io.StringIO())
+        rafi = User.objects.get(username="rafi")
+        self.assertTrue(rafi.is_superuser and rafi.is_staff and rafi.check_password("a-long-owner-pass-77"))
+        self.assertEqual(rafi.email, "rafi@x.com")
+        boss = User.objects.get(username="boss")
+        self.assertFalse(boss.is_superuser or boss.is_staff)  # the new owner adds them as staff if they want
+        # Run again with a new password: kept unless --reset-password, so OWNER_PASSWORD can leave .env after setup.
+        with mock.patch.dict("os.environ", {**env, "OWNER_PASSWORD": "another-owner-pass-88"}):
+            call_command("sync_owner", stdout=io.StringIO())
+            self.assertTrue(User.objects.get(username="rafi").check_password("a-long-owner-pass-77"))
+            call_command("sync_owner", "--reset-password", stdout=io.StringIO())
+        self.assertTrue(User.objects.get(username="rafi").check_password("another-owner-pass-88"))
+
+    def test_sync_owner_refuses_weak_password_and_taken_email(self):
+        with mock.patch.dict("os.environ", {"OWNER_USERNAME": "rafi", "OWNER_EMAIL": "r@x.com", "OWNER_PASSWORD": "123"}):
+            with self.assertRaises(CommandError):
+                call_command("sync_owner", stdout=io.StringIO())
+        with mock.patch.dict("os.environ", {"OWNER_USERNAME": "rafi", "OWNER_EMAIL": "clerk@x.com",
+                                            "OWNER_PASSWORD": "a-long-owner-pass-77"}):
+            with self.assertRaises(CommandError):
+                call_command("sync_owner", stdout=io.StringIO())
+        self.assertTrue(User.objects.get(username="boss").is_superuser)
+
+    # Users admin: nobody climbs above their own permissions
+
+    def test_superuser_box_is_never_shown(self):
+        self.as_owner()
+        r = self.client.get(f"/admin/auth/user/{self.clerk.pk}/change/")
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("is_superuser", r.context["adminform"].form.fields)
+
+    def test_staff_cannot_edit_or_delete_the_owner(self):
+        self.clerk.user_permissions.add(perm("auth.delete_user"))
+        self.as_clerk()
+        r = self.client.post(f"/admin/auth/user/{self.owner.pk}/change/", {"username": "boss", "email": "evil@x.com"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.client.post(f"/admin/auth/user/{self.owner.pk}/delete/", {"post": "yes"}).status_code, 403)
+        self.assertEqual(User.objects.get(pk=self.owner.pk).email, "boss@x.com")
+
+    def test_staff_can_only_hand_out_permissions_they_hold(self):
+        self.as_clerk()
+        r = self.client.get(f"/admin/auth/user/{self.clerk.pk}/change/")
+        self.assertNotIn("user_permissions", r.context["adminform"].form.fields)  # not even their own
+        customer = User.objects.create_user("cust", "cust@x.com")
+        r = self.client.get(f"/admin/auth/user/{customer.pk}/change/")
+        choices = r.context["adminform"].form.fields["user_permissions"].queryset
+        self.assertIn(perm("shop.change_order"), choices)
+        self.assertNotIn(perm("shop.delete_product"), choices)
+
+    def test_only_staff_added_on_the_staff_page_can_log_in_to_the_admin(self):
+        customer = User.objects.create_user("cust", "cust@x.com", "pass-1234-word")
+        with self.assertRaises(AssertionError):
+            admin_login(self.client, customer)  # right password and code, but not staff
+        self.as_owner()
+        r = self.client.post(f"/admin/auth/user/{customer.pk}/change/", {
+            "username": "cust", "email": "cust@x.com", "is_staff": "on", "is_active": "on",
+            "date_joined_0": "2026-01-01", "date_joined_1": "00:00:00", "orders-TOTAL_FORMS": "0",
+            "orders-INITIAL_FORMS": "0"})
+        self.assertEqual(r.status_code, 302)
+        self.assertFalse(User.objects.get(pk=customer.pk).is_staff)  # the Users page can't make staff
+        self.client.post("/admin/staff/", {"email": "cust@x.com"})
+        self.client.logout()
+        self.client.post(self.invite_link(), {"password1": "a-new-pass-5678", "password2": "a-new-pass-5678"})
+        self.assertTrue(User.objects.get(pk=customer.pk).is_staff)
+        admin_login(self.client, customer, "a-new-pass-5678")
+
+    # Staff page
+
+    def test_staff_page_needs_permission_to_change_users(self):
+        helper = User.objects.create_user("helper", "h@x.com", "pass-1234-word", is_staff=True)
+        admin_login(self.client, helper)
+        self.assertEqual(self.client.get("/admin/staff/").status_code, 403)
+        self.client.logout()
+        self.as_owner()
+        self.assertContains(self.client.get("/admin/staff/"), "clerk@x.com")
+
+    def test_every_permission_box_explains_itself(self):
+        from .staff import GENERIC_HELP, PERM_HELP
+        self.as_owner()
+        page = self.client.get("/admin/staff/")
+        boxes = [c for row in page.context["grid"] for c in [*row["cells"], *row["parts"]] if c]
+        self.assertTrue(boxes)
+        self.assertFalse([c for c in boxes if c["help"] in GENERIC_HELP.values()])  # every section has its own text
+        self.assertContains(page, 'role="tooltip"', count=len(boxes))
+        self.assertContains(page, PERM_HELP[("shop", "order")]["delete"])
+        orders = next(r for r in page.context["grid"] if r["label"] == "Orders")
+        self.assertEqual([c["label"] for c in orders["parts"]], ["Mark shipped", "Mark delivered", "Cancel",
+                                                             "Fix buyer's name, phone and email", "Fix delivery address and city"])
+
+    # Parts of "change": each can be given alone
+
+    def as_staff_with(self, *codes):
+        self.clerk.user_permissions.set([perm(c) for c in codes])
+        self.as_clerk()
+
+    def test_shipping_only_staff_ship_but_cannot_cancel_or_edit_delivery(self):
+        self.as_staff_with("shop.view_order", "shop.mark_order_shipped", "shop.mark_order_delivered")
+        url = f"/admin/shop/order/{self.order.pk}/change/"
+        form = self.client.get(url).context["adminform"].form
+        self.assertNotIn("address", form.fields)
+        self.assertEqual([k for k, _ in form.fields["status"].choices], ["pending", "shipped", "delivered"])
+        self.assertContains(self.client.post(url, self.order_form(status="cancelled")), "Select a valid choice")
+        act = lambda a: self.client.post("/admin/shop/order/", {"action": a, "_selected_action": [self.order.pk]})
+        act("mark_cancelled")  # not offered to them: refused
+        self.assertEqual(Order.objects.get(pk=self.order.pk).status, "pending")
+        act("mark_shipped")
+        self.assertEqual(Order.objects.get(pk=self.order.pk).status, "shipped")
+
+    def test_cancel_only_staff_can_only_cancel(self):
+        self.as_staff_with("shop.view_order", "shop.cancel_order")
+        url = f"/admin/shop/order/{self.order.pk}/change/"
+        form = self.client.get(url).context["adminform"].form
+        self.assertEqual([k for k, _ in form.fields["status"].choices], ["pending", "cancelled"])
+        self.assertEqual(self.client.post(url, self.order_form(status="cancelled")).status_code, 302)
+        self.assertEqual(Order.objects.get(pk=self.order.pk).status, "cancelled")
+
+    def test_delivery_only_staff_fix_the_address_but_not_the_status(self):
+        self.as_staff_with("shop.edit_order_address")
+        url = f"/admin/shop/order/{self.order.pk}/change/"
+        fields = self.client.get(url).context["adminform"].form.fields
+        self.assertNotIn("status", fields)
+        self.assertNotIn("phone", fields)  # contact details are their own permission
+        self.assertEqual(self.client.post(url, self.order_form(address="New road 9")).status_code, 302)
+        self.assertEqual(Order.objects.get(pk=self.order.pk).address, "New road 9")
+
+    def test_staff_who_see_orders_see_their_items(self):
+        p = Product.objects.create(category=Category.objects.create(name="C", slug="c"), name="P", slug="p",
+                                   price=50, image="https://x.y/a.jpg", stock=3)
+        self.order.items.create(product=p, name="P", price=50, quantity=2)
+        self.as_staff_with("shop.view_order")
+        self.assertContains(self.client.get(f"/admin/shop/order/{self.order.pk}/change/"), "Line total")
+
+    def test_price_only_staff_change_prices_and_nothing_else(self):
+        p = Product.objects.create(category=Category.objects.create(name="C", slug="c"), name="P", slug="p",
+                                   price=50, image="https://x.y/a.jpg", stock=3)
+        self.as_staff_with("shop.view_product", "shop.edit_product_price")
+        page = self.client.get(f"/admin/shop/product/{p.pk}/change/")
+        self.assertEqual(set(page.context["adminform"].form.fields), {"price"})
+        inlines = {f.formset.prefix: f for f in page.context["inline_admin_formsets"]}
+        self.assertFalse(inlines["photos"].has_change_permission)
+        self.assertFalse(inlines["comments"].has_delete_permission)
+        self.assertTrue(inlines["variants"].has_change_permission)
+        mgmt = {f"{k}-{n}": 0 for k in ("photos", "options", "variants", "comments") for n in ("TOTAL_FORMS", "INITIAL_FORMS")}
+        r = self.client.post(f"/admin/shop/product/{p.pk}/change/", {**mgmt, "price": 40, "name": "Hacked"})
+        self.assertEqual(r.status_code, 302)
+        p.refresh_from_db()
+        self.assertEqual((p.price, p.name, p.stock), (40, "P", 3))
+        r = self.client.post("/admin/shop/product/", {"form-TOTAL_FORMS": 1, "form-INITIAL_FORMS": 1, "form-0-id": p.pk,
+                                                      "form-0-price": 30, "form-0-stock": 99, "_save": "Save"})
+        p.refresh_from_db()
+        self.assertEqual((p.price, p.stock), (30, 3))  # the list page's stock column is locked too
+
+    def test_deliver_only_staff_cannot_ship(self):
+        self.as_staff_with("shop.view_order", "shop.mark_order_delivered")
+        form = self.client.get(f"/admin/shop/order/{self.order.pk}/change/").context["adminform"].form
+        self.assertEqual([k for k, _ in form.fields["status"].choices], ["pending", "delivered"])
+        self.client.post("/admin/shop/order/", {"action": "mark_shipped", "_selected_action": [self.order.pk]})
+        self.assertEqual(Order.objects.get(pk=self.order.pk).status, "pending")
+
+    def test_staff_cannot_undo_a_delivery(self):
+        Order.objects.filter(pk=self.order.pk).update(status="delivered")
+        url = f"/admin/shop/order/{self.order.pk}/change/"
+        for code, action in [("shop.mark_order_shipped", "mark_shipped"), ("shop.cancel_order", "mark_cancelled")]:
+            self.as_staff_with("shop.view_order", code)
+            self.assertEqual([k for k, _ in self.client.get(url).context["adminform"].form.fields["status"].choices],
+                             ["delivered"])
+            self.client.post("/admin/shop/order/", {"action": action, "_selected_action": [self.order.pk]})
+            self.assertEqual(Order.objects.get(pk=self.order.pk).status, "delivered")
+            self.client.logout()
+
+    def test_comment_edit_and_delete_are_given_apart(self):
+        p = Product.objects.create(category=Category.objects.create(name="C", slug="c"), name="P", slug="p",
+                                   price=50, image="https://x.y/a.jpg", stock=3)
+        url = f"/admin/shop/product/{p.pk}/change/"
+        for codes, edit, delete in [(["shop.edit_product_comments"], True, False),
+                                    (["shop.delete_product_comments"], False, True)]:
+            self.as_staff_with("shop.view_product", *codes)
+            comments = {f.formset.prefix: f for f in self.client.get(url).context["inline_admin_formsets"]}["comments"]
+            self.assertEqual((comments.has_change_permission, comments.has_delete_permission), (edit, delete))
+            self.client.logout()
+
+    def test_part_shows_in_the_staff_list(self):
+        self.as_staff_with("shop.view_order", "shop.cancel_order", "auth.change_user")
+        self.assertContains(self.client.get("/admin/staff/"), "Orders: view, cancel")
+
+    def test_invite_by_email_then_accept_makes_staff_with_those_permissions(self):
+        self.as_owner()
+        r = self.client.post("/admin/staff/", {"email": "New@X.com", "perms": [perm("shop.view_product").pk]})
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(mail.outbox[0].to, ["new@x.com"])
+        link = urlparse(next(w for w in mail.outbox[0].body.split() if "/admin/staff/join/" in w)).path
+        self.client.logout()
+        page = self.client.get(link)
+        self.assertContains(page, "new@x.com")
+        form = {"username": "newbie", "password1": "a-good-pass-1234", "password2": "a-good-pass-1234"}
+        self.assertContains(self.client.post(link, {**form, "password2": "other-pass-1234"}), "match")
+        r = self.client.post(link, form)
+        self.assertEqual(r.status_code, 302)
+        newbie = User.objects.get(username="newbie")
+        self.assertTrue(newbie.is_staff and not newbie.is_superuser)
+        self.assertEqual(newbie.get_all_permissions(), {"shop.view_product"})
+        self.assertFalse(StaffInvite.objects.exists())
+        self.assertEqual(self.client.get(link).status_code, 404)  # single use
+        admin_login(self.client, newbie, "a-good-pass-1234")
+
+    def test_invite_link_expires(self):
+        self.as_owner()
+        self.client.post("/admin/staff/", {"email": "late@x.com"})
+        link = urlparse(next(w for w in mail.outbox[0].body.split() if "/admin/staff/join/" in w)).path
+        StaffInvite.objects.update(sent=timezone.now() - timedelta(days=4))
+        self.assertEqual(self.client.get(link).status_code, 404)
+
+    def test_resend_replaces_the_old_link(self):
+        self.as_owner()
+        self.client.post("/admin/staff/", {"email": "again@x.com"})
+        invite = StaffInvite.objects.get()
+        self.client.post(f"/admin/staff/invite/{invite.pk}/", {"action": "resend"})
+        old, new = [urlparse(next(w for w in m.body.split() if "/admin/staff/join/" in w)).path for m in mail.outbox]
+        self.assertEqual(self.client.get(old).status_code, 404)
+        self.assertEqual(self.client.get(new).status_code, 200)
+
+    def invite_link(self):
+        return urlparse(next(w for w in mail.outbox[-1].body.split() if "/admin/staff/join/" in w)).path
+
+    def test_existing_customer_email_gets_an_invite_and_the_inbox_owner_sets_the_password(self):
+        # Sign-up doesn't verify emails: whoever registered this one may not own it, so they must not become staff.
+        squatter = User.objects.create_user("mallory", "cust@x.com", "mallory-pass-998")
+        token = Token.objects.create(user=squatter)
+        self.as_owner()
+        self.client.post("/admin/staff/", {"email": "CUST@x.com", "perms": [perm("shop.view_order").pk]})
+        squatter.refresh_from_db()
+        self.assertFalse(squatter.is_staff)
+        self.assertEqual(mail.outbox[0].to, ["cust@x.com"])
+        link = self.invite_link()
+        self.client.logout()
+        self.assertNotIn("username", self.client.get(link).context["form"].fields)  # the account keeps its name
+        r = self.client.post(link, {"password1": "the-real-owner-77", "password2": "the-real-owner-77"})
+        self.assertEqual(r.status_code, 302)
+        user = User.objects.get(pk=squatter.pk)
+        self.assertTrue(user.is_staff and user.check_password("the-real-owner-77"))
+        self.assertEqual(user.get_all_permissions(), {"shop.view_order"})
+        self.assertFalse(Token.objects.filter(key=token.key).exists())  # the old password's holder is signed out
+        self.assertEqual(self.client.post("/admin/login/", {"username": "cust@x.com",
+                                                            "password": "mallory-pass-998"}).status_code, 200)
+
+    def test_account_made_after_the_invite_is_taken_over_by_the_inbox_owner(self):
+        self.as_owner()
+        self.client.post("/admin/staff/", {"email": "hire@x.com", "perms": [perm("shop.view_order").pk]})
+        squatter = User.objects.create_user("mallory", "hire@x.com", "mallory-pass-998")
+        self.client.logout()
+        self.client.post(self.invite_link(), {"password1": "the-real-owner-77", "password2": "the-real-owner-77"})
+        user = User.objects.get(pk=squatter.pk)
+        self.assertTrue(user.is_staff and user.check_password("the-real-owner-77"))
+
+    def test_invite_dies_when_the_inviter_can_no_longer_add_staff(self):
+        self.clerk.user_permissions.set([perm("auth.change_user"), perm("shop.view_order")])
+        self.as_clerk()
+        self.client.post("/admin/staff/", {"email": "sock@x.com", "perms": [perm("shop.view_order").pk]})
+        link = self.invite_link()
+        self.client.logout()
+        self.clerk.user_permissions.set([perm("auth.change_user")])  # lost what the invite hands out
+        form = {"username": "sock", "password1": "sock-pass-4471x", "password2": "sock-pass-4471x"}
+        self.client.post(link, form)
+        self.assertEqual(User.objects.get(username="sock").get_all_permissions(), set())
+        StaffInvite.objects.all().delete()
+        User.objects.filter(username="sock").delete()
+        self.as_clerk()
+        self.client.post("/admin/staff/", {"email": "sock@x.com"})
+        link = self.invite_link()
+        self.client.logout()
+        self.clerk.is_staff = False  # removed from staff
+        self.clerk.save()
+        self.assertEqual(self.client.get(link).status_code, 404)
+        self.client.post(link, form)
+        self.assertFalse(User.objects.filter(username="sock").exists())
+
+    def test_staff_cannot_mark_orders_pending(self):
+        Order.objects.filter(pk=self.order.pk).update(status="shipped")
+        self.as_staff_with("shop.view_order", "shop.mark_order_shipped")
+        r = self.client.post("/admin/shop/order/", {"action": "mark_pending", "_selected_action": [self.order.pk]})
+        self.assertLess(r.status_code, 500)
+        self.assertEqual(Order.objects.get(pk=self.order.pk).status, "shipped")
+
+    @override_settings(DEBUG=True)
+    def test_in_development_new_email_becomes_staff_without_invite(self):
+        User.objects.create_user("new", "other@x.com")
+        self.as_owner()
+        self.client.post("/admin/staff/", {"email": "New@X.com", "perms": [perm("shop.view_product").pk]})
+        user = User.objects.get(email="new@x.com")
+        self.assertEqual(user.username, "new2")  # "new" is taken
+        self.assertTrue(user.is_staff and not user.is_superuser and user.has_usable_password())
+        self.assertEqual(user.get_all_permissions(), {"shop.view_product"})
+        self.assertEqual(mail.outbox, [])
+        self.assertFalse(StaffInvite.objects.exists())
+
+    def test_staff_manager_cannot_grant_more_than_they_hold(self):
+        self.as_clerk()
+        self.client.post("/admin/staff/", {"email": "pal@x.com",
+                                           "perms": [perm("shop.view_order").pk, perm("shop.delete_product").pk]})
+        self.assertEqual({f"{p.content_type.app_label}.{p.codename}" for p in StaffInvite.objects.get().permissions.all()},
+                         {"shop.view_order"})
+
+    def test_staff_cannot_change_their_own_access_or_someone_above_them(self):
+        boss2 = User.objects.create_user("lead", "lead@x.com", is_staff=True)
+        boss2.user_permissions.set([perm("shop.delete_product")])
+        self.as_clerk()
+        self.assertEqual(self.client.post(f"/admin/staff/{self.clerk.pk}/", {"action": "remove"}).status_code, 403)
+        self.assertEqual(self.client.post(f"/admin/staff/{boss2.pk}/", {"action": "remove"}).status_code, 403)
+        self.assertEqual(self.client.post(f"/admin/staff/{self.owner.pk}/", {"action": "remove"}).status_code, 404)
+
+    def test_owner_edits_and_removes_staff(self):
+        self.as_owner()
+        self.client.post(f"/admin/staff/{self.clerk.pk}/", {"perms": [perm("shop.view_order").pk]})
+        self.assertEqual(User.objects.get(pk=self.clerk.pk).get_all_permissions(), {"shop.view_order"})
+        self.client.post(f"/admin/staff/{self.clerk.pk}/", {"action": "remove"})
+        clerk = User.objects.get(pk=self.clerk.pk)
+        self.assertFalse(clerk.is_staff)
+        self.assertEqual(clerk.get_all_permissions(), set())
+
+    # Orders: the owner may break the rules, after a warning
+
+    def order_form(self, **changes):
+        o = self.order
+        data = {"status": o.status, "full_name": o.full_name, "phone": o.phone, "email": o.email,
+                "address": o.address, "city": o.city, "items-TOTAL_FORMS": "0", "items-INITIAL_FORMS": "0"}
+        if self.client.session.get("_auth_user_id") == str(self.owner.pk):
+            data.update(user="", payment=o.payment, subtotal=o.subtotal, delivery_fee=o.delivery_fee, total=o.total)
+        return {**data, **changes}
+
+    def test_staff_still_cannot_delete_orders(self):
+        self.clerk.user_permissions.add(perm("shop.delete_order"))
+        self.as_clerk()
+        self.assertEqual(self.client.post(f"/admin/shop/order/{self.order.pk}/delete/", {"post": "yes"}).status_code, 403)
+        self.assertTrue(Order.objects.filter(pk=self.order.pk).exists())
+
+    def test_owner_deleting_a_pending_order_puts_stock_back(self):
+        cat = Category.objects.create(name="C", slug="c")
+        p = Product.objects.create(category=cat, name="P", slug="p", price=50, image="https://x.y/a.jpg", stock=3)
+        self.order.items.create(product=p, name="P", price=50, quantity=2)
+        self.as_owner()
+        self.assertContains(self.client.get(f"/admin/shop/order/{self.order.pk}/delete/"), "Owner only")
+        self.client.post(f"/admin/shop/order/{self.order.pk}/delete/", {"post": "yes"})
+        self.assertFalse(Order.objects.filter(pk=self.order.pk).exists())
+        self.assertEqual(Product.objects.get(pk=p.pk).stock, 5)
+
+    def test_owner_edits_money_only_after_ticking_the_warning(self):
+        self.as_owner()
+        url = f"/admin/shop/order/{self.order.pk}/change/"
+        self.assertContains(self.client.post(url, self.order_form(total=999)), "breaks the order rules")
+        self.assertEqual(Order.objects.get(pk=self.order.pk).total, 160)
+        self.assertEqual(self.client.post(url, self.order_form(total=999, confirm_override="on")).status_code, 302)
+        self.assertEqual(Order.objects.get(pk=self.order.pk).total, 999)
+
+    def test_owner_can_reopen_a_cancelled_order_after_the_warning(self):
+        Order.objects.filter(pk=self.order.pk).update(status="cancelled")
+        self.order.refresh_from_db()
+        self.as_owner()
+        url = f"/admin/shop/order/{self.order.pk}/change/"
+        self.assertContains(self.client.post(url, self.order_form(status="pending")), "breaks the order rules")
+        self.assertEqual(self.client.post(url, self.order_form(status="pending", confirm_override="on")).status_code, 302)
+        self.assertEqual(Order.objects.get(pk=self.order.pk).status, "pending")
+
+    def test_plain_status_change_needs_no_tick(self):
+        self.as_owner()
+        r = self.client.post(f"/admin/shop/order/{self.order.pk}/change/", self.order_form(status="shipped"))
+        self.assertEqual(r.status_code, 302)
+
+
+class PermissionSplitMigrationTests(TransactionTestCase):
+    """0017 turns each old permission into its finer parts, so staff keep exactly what they could do."""
+
+    def test_old_permissions_become_their_parts(self):
+        executor = MigrationExecutor(connection)
+        executor.migrate([("shop", "0016_staff_permission_parts")])
+        apps = executor.loader.project_state([("shop", "0016_staff_permission_parts")]).apps
+        P, U, G = (apps.get_model("auth", m) for m in ("Permission", "User", "Group"))
+        ct = apps.get_model("contenttypes", "ContentType").objects
+        product = ct.get_or_create(app_label="shop", model="product")[0]
+        order = ct.get_or_create(app_label="shop", model="order")[0]
+        details = P.objects.get_or_create(content_type=product, codename="edit_product_details", defaults={"name": "x"})[0]
+        ship = P.objects.get_or_create(content_type=order, codename="ship_order", defaults={"name": "x"})[0]
+        u = U.objects.create(username="old-staff")
+        u.user_permissions.add(details)
+        G.objects.create(name="shippers").permissions.add(ship)
+
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        self.assertEqual(set(User.objects.get(username="old-staff").user_permissions.values_list("codename", flat=True)),
+                         {"edit_product_name", "edit_product_category", "edit_product_description",
+                          "edit_product_photos", "edit_product_options", "edit_product_reviews"})
+        self.assertEqual(set(Group.objects.get(name="shippers").permissions.values_list("codename", flat=True)),
+                         {"mark_order_shipped", "mark_order_delivered"})
+        self.assertFalse(Permission.objects.filter(codename__in=["edit_product_details", "ship_order"]).exists())
+
+    def test_undoing_gives_old_permissions_only_to_who_held_every_part(self):
+        perm = lambda c: Permission.objects.get(content_type__app_label="shop", codename=c)
+        full, half = User.objects.create(username="full"), User.objects.create(username="half")
+        full.user_permissions.add(perm("edit_product_price"), perm("edit_product_discount"), perm("mark_order_shipped"),
+                                  perm("mark_order_delivered"))
+        half.user_permissions.add(perm("edit_product_price"), perm("mark_order_shipped"))
+
+        MigrationExecutor(connection).migrate([("shop", "0016_staff_permission_parts")])
+        codes = lambda u: set(u.user_permissions.values_list("codename", flat=True))
+        self.assertEqual(codes(full), {"edit_product_price", "ship_order"})
+        self.assertEqual(codes(half), set())  # price alone must not come back as price and discount
+        self.assertEqual(Permission.objects.get(codename="edit_product_price").name, "Change prices")
+        self.assertFalse(Permission.objects.filter(codename__in=["edit_product_discount", "mark_order_shipped"]).exists())
+
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        self.assertEqual(codes(full), {"edit_product_price", "edit_product_discount", "mark_order_shipped",
+                                       "mark_order_delivered"})
+
+
+class AiAppSignInTests(APITestCase):
+    """An AI app (the MCP server's client) signs in once over OAuth and stays signed in as the buyer."""
+    REDIRECT = "http://127.0.0.1:33418/callback"
+
+    def setUp(self):
+        cache.clear()  # app_register counts every setUp's registration
+        self.user = User.objects.create_user("rahim", "r@x.com", "pass-1234-word")
+        self.web = Token.objects.create(user=self.user)
+        reg = self.client.post("/api/oauth/register/", {
+            "client_name": "Claude Code", "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, format="json")
+        self.assertEqual(reg.status_code, 201, reg.content)
+        self.client_id = reg.json()["client_id"]
+        self.verifier = "v" * 64
+
+    def query(self, **over):
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(self.verifier.encode()).digest()).rstrip(b"=").decode()
+        return urlencode({"response_type": "code", "client_id": self.client_id, "redirect_uri": self.REDIRECT,
+                          "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1", "scope": "shop",
+                          "resource": settings.MCP_RESOURCE_URL} | over)
+
+    def as_buyer(self):
+        c = APIClient()
+        c.credentials(HTTP_AUTHORIZATION=f"Token {self.web.key}")
+        return c
+
+    def bearer(self, token):
+        c = APIClient()
+        c.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        return c
+
+    def tokens(self, **over):
+        res = self.as_buyer().post(f"/api/oauth/connect/?{self.query(**over)}", {"allow": True}, format="json")
+        code = parse_qs(urlparse(res.json()["redirect"]).query)["code"][0]
+        res = APIClient().post("/api/oauth/token/", {"grant_type": "authorization_code", "code": code,
+                                                     "redirect_uri": self.REDIRECT, "client_id": self.client_id,
+                                                     "code_verifier": self.verifier})
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()
+
+    def refresh(self, refresh_token):
+        return APIClient().post("/api/oauth/token/", {"grant_type": "refresh_token", "refresh_token": refresh_token,
+                                                      "client_id": self.client_id})
+
+    def test_metadata_lists_the_endpoints(self):
+        meta = self.client.get("/.well-known/oauth-authorization-server").json()
+        self.assertEqual(meta["issuer"], "http://testserver")
+        self.assertEqual(meta["authorization_endpoint"], "http://testserver/api/oauth/authorize/")
+        self.assertEqual(meta["token_endpoint"], "http://testserver/api/oauth/token/")
+        self.assertEqual(meta["registration_endpoint"], "http://testserver/api/oauth/register/")
+        self.assertEqual(meta["code_challenge_methods_supported"], ["S256"])
+        self.assertEqual(meta["grant_types_supported"], ["authorization_code", "refresh_token"])
+        self.assertIn("none", meta["token_endpoint_auth_methods_supported"])  # public clients, PKCE
+
+    def test_authorize_hands_the_request_to_the_connect_page(self):
+        res = self.client.get(f"/api/oauth/authorize/?{self.query()}")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res["Location"], f"/connect?{self.query()}")
+
+    def test_connect_asks_a_signed_in_buyer(self):
+        self.assertEqual(APIClient().get(f"/api/oauth/connect/?{self.query()}").status_code, 401)
+        page = self.as_buyer().get(f"/api/oauth/connect/?{self.query()}").json()
+        self.assertIn("Claude Code", page["title"])
+        self.assertIn("rahim", page["lead"])
+        self.assertIn("127.0.0.1", page["returns_to"])
+
+    def test_an_unregistered_return_address_is_refused_not_followed(self):
+        for method in ("get", "post"):
+            res = getattr(self.as_buyer(), method)(f"/api/oauth/connect/?{self.query(redirect_uri='https://evil.example/cb')}",
+                                                    {"allow": True}, format="json")
+            self.assertEqual(res.status_code, 400)
+            self.assertNotIn("redirect", res.json())
+            self.assertTrue(res.json()["message"])
+
+    def test_dont_allow_sends_the_app_access_denied(self):
+        res = self.as_buyer().post(f"/api/oauth/connect/?{self.query()}", {"allow": False}, format="json")
+        back = parse_qs(urlparse(res.json()["redirect"]).query)
+        self.assertEqual((back["error"], back["state"]), (["access_denied"], ["s1"]))
+
+    def test_the_app_acts_as_the_buyer(self):
+        tokens = self.tokens()
+        app = self.bearer(tokens["access_token"])
+        me = app.get("/api/auth/me/").json()
+        self.assertEqual((me["username"], me["resource"], me["scopes"]), ("rahim", [settings.MCP_RESOURCE_URL], ["shop"]))
+        self.assertEqual(app.get("/api/orders/").status_code, 200)
+        self.assertEqual(self.as_buyer().get("/api/auth/me/").json(), {"id": self.user.pk, "username": "rahim"})
+
+    def test_the_app_renews_its_tokens_without_the_buyer(self):
+        tokens = self.tokens()
+        AccessToken.objects.update(expires=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.bearer(tokens["access_token"]).get("/api/auth/me/").status_code, 401)
+        res = self.refresh(tokens["refresh_token"])
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(self.bearer(res.json()["access_token"]).get("/api/auth/me/").status_code, 200)
+        self.assertIsNone(settings.OAUTH2_PROVIDER["REFRESH_TOKEN_EXPIRE_SECONDS"])  # the sign-in never runs out
+
+    def test_web_logout_keeps_the_app_but_a_new_password_signs_it_out(self):
+        tokens = self.tokens()
+        self.as_buyer().post("/api/auth/logout/")
+        self.assertEqual(self.bearer(tokens["access_token"]).get("/api/auth/me/").status_code, 200)
+        self.user.set_password("new-pass-5678-word")
+        self.user.save()
+        self.assertEqual(self.bearer(tokens["access_token"]).get("/api/auth/me/").status_code, 401)
+        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 400)
+
+    def test_a_bad_app_token_is_refused_not_served_as_a_guest(self):
+        for path in ("/api/cart/", "/api/orders/", "/api/products/"):
+            self.assertEqual(self.bearer("not-a-token").get(path).status_code, 401, path)
+        self.assertEqual(self.bearer("not-a-token").post("/api/orders/", ADDR, format="json").status_code, 401)
+
+    def test_a_disabled_account_is_signed_out(self):
+        tokens = self.tokens()
+        User.objects.filter(pk=self.user.pk).update(is_active=False)
+        self.assertEqual(self.bearer(tokens["access_token"]).get("/api/auth/me/").status_code, 401)
+
+    def test_a_token_for_another_site_is_refused(self):
+        tokens = self.tokens(resource="https://other.example/api")
+        self.assertEqual(self.bearer(tokens["access_token"]).get("/api/auth/me/").status_code, 401)
+
+    def test_an_app_cannot_connect_apps_for_the_buyer(self):
+        app = self.bearer(self.tokens()["access_token"])
+        res = app.post(f"/api/oauth/connect/?{self.query()}", {"allow": True}, format="json")
+        self.assertEqual(res.status_code, 401)
+        self.assertNotIn("redirect", res.json())
+
+    def test_a_connect_answer_that_is_not_an_object_is_not_allow(self):
+        res = self.as_buyer().post(f"/api/oauth/connect/?{self.query()}", [True], format="json")
+        self.assertEqual(parse_qs(urlparse(res.json()["redirect"]).query)["error"], ["access_denied"])
+
+    def test_an_admin_made_token_with_no_app_is_not_an_app(self):
+        AccessToken.objects.create(user=self.user, token="t" * 40, scope="shop",
+                                   expires=timezone.now() + timedelta(hours=1))
+        self.assertEqual(self.bearer("t" * 40).get("/api/auth/me/").json(), {"id": self.user.pk, "username": "rahim"})
+
+    def test_an_app_only_browses_shops_and_orders(self):
+        app = self.bearer(self.tokens()["access_token"])
+        self.assertEqual(app.get("/api/products/").status_code, 200)
+        self.assertNotEqual(app.post("/api/cart/", {"product": 0, "quantity": 1}, format="json").status_code, 403)
+        for method, path in (("post", "/api/products/rice/comments/"), ("patch", "/api/comments/1/"),
+                             ("delete", "/api/comments/1/"), ("post", "/api/comments/1/like/"),
+                             ("get", "/api/comments/1/replies/"), ("post", "/api/orders/claim/"),
+                             ("get", "/api/cart/1/")):
+            self.assertEqual(getattr(app, method)(path, {}, format="json").status_code, 403, (method, path))
+
+    def register(self, name):
+        return APIClient().post("/api/oauth/register/", {
+            "client_name": name, "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, format="json")
+
+    def test_an_app_cannot_take_the_shops_name(self):
+        for name in ("Haat", "H.A.A.T Official", "ｈａａｔ shop", "haat​", "hāat", "hаat", "һaaт"):
+            res = self.register(name)
+            self.assertEqual((res.status_code, res.json()["error"]), (400, "invalid_client_metadata"), name)
+        reg = self.register("Cursor").json()
+        res = APIClient().put(f"/api/oauth/register/{reg['client_id']}/", {
+            "client_name": "Haat", "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none"},
+            format="json", HTTP_AUTHORIZATION=f"Bearer {reg['registration_access_token']}")
+        self.assertEqual(res.status_code, 400)
+
+    def test_an_app_registers_for_a_buyers_sign_in_only(self):
+        for grants in (["client_credentials"], ["authorization_code", "password"],
+                       ["urn:ietf:params:oauth:grant-type:device_code"]):
+            res = APIClient().post("/api/oauth/register/", {
+                "client_name": "Bot", "redirect_uris": [self.REDIRECT], "grant_types": grants}, format="json")
+            self.assertEqual((res.status_code, res.json()["error"]), (400, "invalid_client_metadata"), grants)
+
+    def test_a_look_alike_return_host_is_never_shown_to_the_buyer(self):
+        # Registration takes "һaat" (Cyrillic һ), but oauthlib refuses non-ASCII return addresses at sign-in,
+        # so /connect can't show "you go back to һaat.example". Guards that if oauthlib ever relaxes it.
+        res = APIClient().post("/api/oauth/register/", {
+            "client_name": "Shop helper", "redirect_uris": ["https://һaat.example/cb"], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code"], "response_types": ["code"]}, format="json")
+        self.client_id, self.REDIRECT = res.json()["client_id"], "https://һaat.example/cb"
+        res = self.as_buyer().get(f"/api/oauth/connect/?{self.query()}")
+        self.assertEqual(res.status_code, 400)
+        self.assertNotIn("returns_to", res.json())
+
+    def test_a_replayed_refresh_token_signs_out_the_whole_chain(self):
+        first = self.tokens()["refresh_token"]
+        second = self.refresh(first).json()["refresh_token"]
+        grace = settings.OAUTH2_PROVIDER["REFRESH_TOKEN_GRACE_PERIOD_SECONDS"] + 1
+        RefreshToken.objects.exclude(revoked=None).update(revoked=timezone.now() - timedelta(seconds=grace))
+        self.assertEqual(self.refresh(first).status_code, 400)  # a copy of the old token turns up
+        self.assertEqual(self.refresh(second).status_code, 400)  # so the newest one dies with it
+
+    def test_app_registration_is_rate_limited(self):
+        codes = [self.register(f"App {i}").status_code for i in range(60)]  # setUp registered one already
+        self.assertEqual((codes[:59], codes[59]), ([201] * 59, 429))
+
+    def test_token_swaps_are_rate_limited(self):
+        codes = [self.refresh("nope").status_code for _ in range(61)]
+        self.assertEqual((codes[:60], codes[60]), ([400] * 60, 429))
+
+    def test_apps_no_buyer_connected_are_pruned_after_a_day(self):
+        self.tokens()  # setUp's app is connected
+        idle = self.register("Idle").json()["client_id"]
+        App = get_application_model()
+        App.objects.update(created=timezone.now() - timedelta(days=2))
+        self.register("Fresh")
+        self.assertEqual(set(App.objects.values_list("name", flat=True)), {"Claude Code", "Fresh"})
+        self.assertFalse(App.objects.filter(client_id=idle).exists())
+
+    def test_an_app_signed_out_by_a_new_password_is_not_pruned(self):
+        tokens = self.tokens()
+        self.user.set_password("new-pass-5678-word")
+        self.user.save()
+        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 400)
+        App = get_application_model()
+        App.objects.update(created=timezone.now() - timedelta(days=2))
+        self.register("Fresh")
+        self.assertTrue(App.objects.filter(client_id=self.client_id).exists())
+
+    def test_the_ai_cart_is_kept_by_the_app_not_by_a_cookie(self):
+        p = Product.objects.create(category=Category.objects.create(name="C", slug="c"), name="P", slug="p",
+                                   price=100, image="https://x.y/b.jpg", stock=5)
+        access = self.tokens()["access_token"]
+        res = self.bearer(access).post("/api/cart/", {"product": p.pk, "quantity": 2}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertNotIn(settings.SESSION_COOKIE_NAME, res.cookies)  # nothing for the MCP server to keep
+        self.assertEqual([l["quantity"] for l in self.bearer(access).get("/api/cart/").json()["lines"]], [2])
+        self.assertEqual(self.as_buyer().get("/api/cart/").json()["lines"], [])  # apart from the website cart
+        self.bearer(access).post("/api/orders/", ADDR | {"expected_total": 260}, format="json")
+        self.assertEqual(self.bearer(access).get("/api/cart/").json()["lines"], [])  # checkout empties it
+
+    def test_an_apps_registration_token_is_not_a_sign_in(self):
+        app = self.bearer(self.register("X").json()["registration_access_token"])
+        for path in ("/api/products/", "/api/auth/me/"):
+            self.assertEqual(app.get(path).status_code, 401, path)

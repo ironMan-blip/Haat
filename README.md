@@ -14,7 +14,7 @@ A simple general store for Bangladesh. React (Vite, Tailwind CSS, shadcn/ui) fro
 - Quick-add buttons on product tiles; out-of-stock states
 - Guest session cart with totals and a free-delivery meter (free at ৳299+, else ৳60)
 - Register / login with password visibility toggle; tokens expire after 30 days
-- Checkout with cash on delivery, Bangladeshi phone and city validation; guests can order without an account
+- Checkout with cash on delivery, Bangladeshi phone and city validation, and the cart's items listed in the order summary; guests can order without an account
 - Checkout sends the total the buyer saw; if the cart changed meanwhile (price, stock, other tab) the order is refused with what changed
 - Phone numbers typed in Bengali digits (০১৭…) are accepted and stored as ASCII
 - Cart auto-fixes itself (sold out, less stock, max qty) and tells the buyer why; header shows "Cart, N items"
@@ -22,20 +22,24 @@ A simple general store for Bangladesh. React (Vite, Tailwind CSS, shadcn/ui) fro
 - Order history (own orders only) with status badges; guest orders from the same browser move to the account on login or sign-up when their phone got an earlier account order delivered, or, when their optional email is the account's, after the buyer opens the link mailed to that address
 - Lucide icons, lazy-loaded routes (stale chunks after a deploy reload the page), toast messages, empty states, scroll-reveal animations, star rating labels
 - Responsive product images (200/400/800px copies from the Daraz CDN)
-- Every price, date, badge and label comes pre-formatted from the API (taka, Indian digit grouping)
+- Every price, date, badge and label comes pre-formatted from the API (taka, Indian digit grouping); all fixed UI words (buttons, headings, aria labels) come from `shop/copy.py` via `/api/config/`, so the React app writes no copy of its own
 - Safe `next` redirect after login/register
 
 **Sellers**
 - Admin dashboard: pending orders, sales today / last 30 days with a sales chart, order progress, recent orders, low stock
 - Manage products (inline price/stock edits, stock filter, image preview), categories, orders
-  (search by id/name/phone, bulk mark shipped/delivered/cancelled), users with their orders, API tokens, 2FA devices
-- Admin 2FA (authenticator app) with lockout after 5 failures
+  (search by id/name/phone, bulk mark shipped/delivered/cancelled), users with their orders, API tokens
+- Admin login lockout after 5 failures
 - Cancelling a pending order restores stock once; cancelled orders can't be reopened; orders can't be deleted
 - Live image preview when editing a product; product options, variant stock/price and extra photos inline
 - Admin product saves refuse to overwrite stock sold since the page loaded
 - Remove abusive comments
 - `seed` command loads 47 cleaned Daraz products; `scripts/fetch_daraz.py` re-pulls them
-- `admin_totp` command sets up or resets a seller's authenticator
+- One owner (the only superuser), set from `backend/.env` by `sync_owner`; a second superuser is refused
+- Staff page (`/admin/staff/`): add staff by email (always an invite link valid 3 days; for an existing account it sets a new password, since sign-up doesn't verify emails), tick what each may do, remove them. Anyone with "change user" can use it, but
+  only hands out permissions they hold and only changes people who hold nothing more
+- The owner may add or delete orders, edit their money and items, or reopen cancelled ones, after ticking a
+  warning; staff never can. Deleting a pending order puts its stock back first
 
 **Safety**
 - Prices from the database, stock locked and decremented in one transaction
@@ -45,6 +49,7 @@ A simple general store for Bangladesh. React (Vite, Tailwind CSS, shadcn/ui) fro
 - CSRF on cart changes
 - Every error returns one readable `message`
 - Production hardening: HTTPS, HSTS, secure cookies, CSP, custom admin path, Redis-shared throttle counts
+- Database connections are reused per worker (60s) with health checks
 
 ## Run it
 
@@ -58,8 +63,8 @@ createdb haat                                # PostgreSQL; local socket by defau
 .venv/bin/python manage.py migrate
 .venv/bin/python manage.py seed              # 47 sample products from Daraz listings
 DJANGO_DEBUG=1 .venv/bin/python manage.py demo_data  # demo users, orders, comments, stock edge cases (password: see --help)
-.venv/bin/python manage.py createsuperuser   # for /admin
-.venv/bin/python manage.py admin_totp <username>  # admin needs an authenticator-app code; scan the printed URL
+cp .env.example .env                         # then fill in OWNER_USERNAME / OWNER_EMAIL / OWNER_PASSWORD
+.venv/bin/python manage.py sync_owner       # makes that account the shop's only owner (superuser)
 .venv/bin/python manage.py runserver 127.0.0.1:8000
 
 # frontend (Node 20+)
@@ -74,8 +79,45 @@ Demo buyer account on the dev database: `demo_buyer` / `haat-demo-2026`.
 
 Tests: `cd backend && DJANGO_DEBUG=1 .venv/bin/python manage.py test shop`
 
-CI (`.github/workflows/ci.yml`, every push/PR): backend tests on PostgreSQL, `pip-audit`, missing-migration check;
-frontend `npm audit`, lint and build.
+### MCP server (AI apps)
+
+`mcp-server/` is a third app, run next to the backend and frontend: an [MCP](https://modelcontextprotocol.io)
+server (Python SDK v2) that lets a buyer's AI app (Claude Code, Claude Desktop…) shop at Haat as them.
+It never touches the database; each tool is a few calls to `/api`.
+
+```bash
+cd mcp-server
+uv venv --python 3.15 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m haat_mcp                  # http://127.0.0.1:8100/mcp (env vars: see .env.example)
+claude mcp add --transport http haat http://127.0.0.1:8100/mcp   # then /mcp in Claude Code to sign in
+```
+
+- **Login once, required.** Every request needs a token, so even listing the tools does. On first connect the
+  app opens the browser: the buyer logs in on the site (or signs up), then allows the app on `/connect`.
+  Django issues the tokens (django-oauth-toolkit: dynamic client registration, PKCE, refresh tokens that
+  never expire). The app stays signed in until the buyer changes their password or the app's tokens are
+  deleted in admin; logging out of the website doesn't sign it out.
+- **App down:** every tool answers "The Haat app is not reachable at …" instead of failing.
+- AI carts are one per buyer, apart from the website cart, and live in the app's session table under a key only the server knows (`shop.auth.AiCartSession`). The MCP server stores nothing, so a restart keeps them.
+
+| Tool | Does | API calls |
+| --- | --- | --- |
+| `store_info` | payment options, delivery cost, cities | `GET /config/` |
+| `find_products` | search or browse by words, category, sort | `GET /products/` |
+| `product_details` | price, options, each combination's stock, specs, latest comments | `GET /products/<slug>/`, `GET /products/<slug>/comments/` |
+| `add_to_cart` | add a product with its options | `GET /products/<slug>/`, `GET /cart/` (CSRF cookie), `POST /cart/` |
+| `view_cart` | items, totals, notes; its `expected_total` goes to checkout | `GET /cart/` |
+| `change_cart` | set a line's quantity, 0 removes it | `PATCH` or `DELETE /cart/<item>/` |
+| `checkout` | cash-on-delivery order; refused if the cart changed since `view_cart` | `GET /cart/`, `POST /orders/` |
+| `my_orders` | the buyer's orders with status | `GET /orders/` |
+
+Tests: `cd mcp-server && .venv/bin/python -m unittest discover tests` (no running app needed).
+
+- Apps may only register for a buyer's sign-in (`authorization_code` + `refresh_token` grants); reusing an
+  old refresh token revokes that app's whole token chain (DOT reuse protection).
+
+CI (`.github/workflows/ci.yml`, every push/PR): backend tests on PostgreSQL (fast password hasher), `pip-audit`,
+missing-migration check; MCP server tests and `pip-audit` on Python 3.15; frontend `npm audit`, lint and build.
 
 ## Architecture
 
@@ -113,25 +155,27 @@ flowchart LR
 frontend/  React 19 + react-router 7, no state library
   src/api.js         fetch wrapper, useFetch hook
   src/store.jsx      StoreProvider: auth token, the server's cart and config responses (hook: useStore.js)
+  src/lib/styles.js  shared Tailwind class strings
   src/components/    one file per shared component (Header, TileGrid, Summary, Qty, Comments, Toast, ...); ui/ holds shadcn/ui
   src/pages/         Home, Shop (category/search/sort), Product, Cart, Checkout, Login, Orders, ClaimOrders (emailed link)
 backend/   Django 5.2 LTS + DRF, one app: shop
   shop/models.py      Category, Product (discount, stock level, specs, rank), ProductOption, ProductVariant,
                       ProductImage, Comment, Order, OrderItem
+  shop/copy.py        every fixed UI string, by page; sent as `text` in /api/config/
   shop/display.py     taka, Indian digit grouping, dates, image sizes: the API sends every string ready to print
   shop/cart.py        session cart: quantities, totals, delivery fee, free-delivery meter
   shop/auth.py        token expiry, CSRF check, client IP, login lockout
   shop/serializers.py order creation from the cart: DB prices, stock lock
   shop/api/           REST layer: catalog.py (config, home, products), checkout.py (cart, orders),
                       accounts.py (register, login, logout), errors.py (one `message` per error), urls.py
-  shop/admin.py       dashboard, 2FA admin site, product/order/user admin
+  shop/admin.py       dashboard, admin site with lockout, product/order/user admin
   shop/management/commands/seed.py  loads + cleans shop/fixtures/daraz_products.json
   scripts/fetch_daraz.py            re-pulls that fixture from Daraz search
 ```
 
 | Endpoint | Method | Auth | Notes |
 | --- | --- | --- | --- |
-| `/api/config/` | GET | - | cities, sort options, payment options, password rules, footer copy and photo |
+| `/api/config/` | GET | - | cities, sort options, payment options, password rules, footer copy and photo, `text` (all UI copy) |
 | `/api/home/` | GET | - | wall, deals, best rated, category menu |
 | `/api/products/?category=&q=&sort=` | GET | - | `{title, count_label, empty, categories, results}`; sort: `price`, `-price`, `-rating` |
 | `/api/products/<slug>/` | GET | - | adds specs, stock level and label, max qty, options, variants, photos, related |
@@ -148,7 +192,7 @@ backend/   Django 5.2 LTS + DRF, one app: shop
 | `/api/orders/` | GET, POST | optional | account's orders, or a guest's orders from this session; POST (CSRF) takes the address and `expected_total`, and orders the session cart |
 
 Every error response carries `message`: the one line the app shows. The frontend only renders: prices (`*_display`),
-badges, rating labels, image sizes (`thumb`/`image`/`image_large`), dates, totals lines and copy all come from the API.
+badges, rating labels, aria labels, image sizes (`thumb`/`image`/`image_large`), dates, totals lines and copy all come from the API.
 
 Order rules (server side, tested): price comes from the database, never the client; stock is locked
 and decremented in one transaction; delivery is free at ৳299 and above, otherwise ৳60; payment is
@@ -164,10 +208,8 @@ are revoked on logout and on any password change. Cart changes need Django's CSR
 reads it from the `csrftoken` cookie that `GET /api/cart/` sets).
 
 Sellers manage products and order status in Django admin (`/admin`, or `DJANGO_ADMIN_PATH`). Admin login
-needs the password plus an authenticator code (log in with the password first, then pick the device and
-enter the code); 5 failures lock that IP and that username out for 15 minutes. Orders can't be deleted
-or have items edited in admin: cancel them instead, which puts the stock back. Lost phone:
-`manage.py admin_totp <username> --reset`.
+needs the account's email and password; 5 failures from one IP lock it out for 15 minutes, and so do 50 against one account from anywhere (high enough that a stranger can't keep the owner out). Orders can't be deleted
+or have items edited in admin: cancel them instead, which puts the stock back.
 
 ## Production settings
 
@@ -182,12 +224,13 @@ and HTTPS redirect, HSTS and secure cookies turn on.
 | `REDIS_URL` | e.g. `redis://localhost:6379/0`; required with more than one worker, so throttle and lockout counts are shared |
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS`, `DEFAULT_FROM_EMAIL` | SMTP for the guest-order claim links (dev prints mail to the console) |
 | `DJANGO_NUM_PROXIES` | number of reverse proxies in front of Django (throttling uses the real client IP); above 0 also trusts the proxy's `X-Forwarded-Proto` for HTTPS |
+| `MCP_RESOURCE_URL` | the MCP server's public address, e.g. `https://mcp.example.com/mcp`; set the same value in the MCP server's env, with `HAAT_URL` (the site) and `HAAT_API` |
 
 Run `manage.py collectstatic` (into `backend/staticfiles/`) so the admin has its CSS, and run
 `manage.py clearsessions` daily (cron): every guest who fills a cart leaves a session row.
 
 Also:
-- Serve the frontend and `/api` from one origin, and have the proxy pass the browser's `Host` header to
+- Serve the frontend, `/api` and `/.well-known/oauth-authorization-server` from one origin, and have the proxy pass the browser's `Host` header to
   Django (nginx: `proxy_set_header Host $host;`). The CSRF check compares it with `Origin`.
 - The built `index.html` carries a Content-Security-Policy. Headers that a `<meta>` tag can't set must come
   from the web server serving the frontend: `Content-Security-Policy: frame-ancestors 'none'`,
