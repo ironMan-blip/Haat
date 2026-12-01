@@ -78,9 +78,10 @@ class CommentActionThrottle(UserThrottle):
 
 def login_fail_keys(username, request, ip_lock=False):
     """{failure counter: failures allowed}, shared by the API and admin logins so neither is a way round
-    the other's lockout. Per account and IP at LOGIN_MAX_FAILS, so one IP can't lock a customer out; per
-    account everywhere at LOGIN_MAX_FAILS_PER_ACCOUNT (LOGIN_MAX_FAILS for staff), against many IPs
-    guessing; per IP with `ip_lock` (admin only: mobile carriers share IPs).
+    the other's lockout. Per account and IP at LOGIN_MAX_FAILS, so one IP can't lock anyone out; per
+    account everywhere at LOGIN_MAX_FAILS_PER_ACCOUNT, staff too (a lower cap would let anyone who knows
+    the owner's email keep them out of the admin), against many IPs guessing; per IP with `ip_lock`
+    (admin only: mobile carriers share IPs).
     Usernames can't differ only by case (see RegisterSerializer), so one counter per lowercased name.
     Both logins strip spaces, the admin also applies NFKC and DRF takes a JSON number, so the key does
     too: else " rahim" or "ｒａｈｉｍ" would be a fresh counter that still guesses rahim's password."""
@@ -89,8 +90,7 @@ def login_fail_keys(username, request, ip_lock=False):
     ip = client_ident(request)
     keys = {f"login-fails:ip:{ip}": settings.LOGIN_MAX_FAILS} if ip_lock else {}
     if isinstance(username, str) and username:
-        staff = User.objects.filter(username__iexact=username, is_staff=True).exists()
-        keys[f"login-fails:user:{username}"] = settings.LOGIN_MAX_FAILS if staff else settings.LOGIN_MAX_FAILS_PER_ACCOUNT
+        keys[f"login-fails:user:{username}"] = settings.LOGIN_MAX_FAILS_PER_ACCOUNT
         keys[f"login-fails:user-ip:{username}:{ip}"] = settings.LOGIN_MAX_FAILS
     return keys
 

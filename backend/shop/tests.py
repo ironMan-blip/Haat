@@ -16,7 +16,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.conf import settings
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
-from oauth2_provider.models import AccessToken, get_application_model
+from oauth2_provider.models import AccessToken, RefreshToken, get_application_model
 from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient, APITestCase
@@ -585,11 +585,16 @@ class SecurityTests(APITestCase):
         self.assertEqual(self.login("pass-1234-word", "10.0.0.1").status_code, 429)
         self.assertEqual(self.login("pass-1234-word", "10.0.1.1").status_code, 200)  # the owner, elsewhere
 
-    def test_staff_lock_after_few_failures_from_anywhere(self):
+    @mock.patch.dict(ScopedThrottle.THROTTLE_RATES, {"auth": "100/min"})  # only the lockout may refuse here
+    def test_a_few_failures_from_anywhere_cannot_lock_staff_out(self):
+        # Anyone who knows a staff email could otherwise keep the owner out of the admin for good.
         User.objects.filter(pk=self.user.pk).update(is_staff=True)
         for i in range(settings.LOGIN_MAX_FAILS):
             self.login("wrong", f"10.0.0.{i}")
-        self.assertEqual(self.login("pass-1234-word", "10.0.1.1").status_code, 429)
+        self.assertEqual(self.login("pass-1234-word", "10.0.1.1").status_code, 200)
+        for _ in range(settings.LOGIN_MAX_FAILS):
+            self.login("wrong", "10.0.2.1")
+        self.assertEqual(self.login("pass-1234-word", "10.0.2.1").status_code, 429)  # one IP guessing still stops
 
     def test_successful_login_resets_the_failure_count(self):
         for i in range(4):
@@ -736,8 +741,8 @@ class AdminSecurityTests(TestCase):
 
     def test_api_login_cannot_guess_admin_passwords_past_the_lockout(self):
         api = APIClient()
-        for i in range(5):
-            api.post("/api/auth/login/", {"username": "boss", "password": "wrong"}, REMOTE_ADDR=f"10.0.0.{i}")
+        for i in range(settings.LOGIN_MAX_FAILS_PER_ACCOUNT):  # many IPs, so only the per-account count trips
+            api.post("/api/auth/login/", {"username": "boss", "password": "wrong"}, REMOTE_ADDR=f"10.0.{i // 250}.{i % 250}")
         self.assertEqual(self.login().status_code, 429)  # admin login shares the count
         r = api.post("/api/auth/login/", {"username": "boss", "password": "pass-1234-word"}, REMOTE_ADDR="10.0.1.1")
         self.assertEqual(r.status_code, 429)  # no oracle: the right password isn't confirmed either
@@ -1807,6 +1812,32 @@ class AiAppSignInTests(APITestCase):
             "client_name": "Haat", "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none"},
             format="json", HTTP_AUTHORIZATION=f"Bearer {reg['registration_access_token']}")
         self.assertEqual(res.status_code, 400)
+
+    def test_an_app_registers_for_a_buyers_sign_in_only(self):
+        for grants in (["client_credentials"], ["authorization_code", "password"],
+                       ["urn:ietf:params:oauth:grant-type:device_code"]):
+            res = APIClient().post("/api/oauth/register/", {
+                "client_name": "Bot", "redirect_uris": [self.REDIRECT], "grant_types": grants}, format="json")
+            self.assertEqual((res.status_code, res.json()["error"]), (400, "invalid_client_metadata"), grants)
+
+    def test_a_look_alike_return_host_is_never_shown_to_the_buyer(self):
+        # Registration takes "һaat" (Cyrillic һ), but oauthlib refuses non-ASCII return addresses at sign-in,
+        # so /connect can't show "you go back to һaat.example". Guards that if oauthlib ever relaxes it.
+        res = APIClient().post("/api/oauth/register/", {
+            "client_name": "Shop helper", "redirect_uris": ["https://һaat.example/cb"], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code"], "response_types": ["code"]}, format="json")
+        self.client_id, self.REDIRECT = res.json()["client_id"], "https://һaat.example/cb"
+        res = self.as_buyer().get(f"/api/oauth/connect/?{self.query()}")
+        self.assertEqual(res.status_code, 400)
+        self.assertNotIn("returns_to", res.json())
+
+    def test_a_replayed_refresh_token_signs_out_the_whole_chain(self):
+        first = self.tokens()["refresh_token"]
+        second = self.refresh(first).json()["refresh_token"]
+        grace = settings.OAUTH2_PROVIDER["REFRESH_TOKEN_GRACE_PERIOD_SECONDS"] + 1
+        RefreshToken.objects.exclude(revoked=None).update(revoked=timezone.now() - timedelta(seconds=grace))
+        self.assertEqual(self.refresh(first).status_code, 400)  # a copy of the old token turns up
+        self.assertEqual(self.refresh(second).status_code, 400)  # so the newest one dies with it
 
     def test_app_registration_is_rate_limited(self):
         codes = [self.register(f"App {i}").status_code for i in range(60)]  # setUp registered one already

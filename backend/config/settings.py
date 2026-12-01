@@ -162,6 +162,8 @@ OAUTH2_PROVIDER = {
     'ACCESS_TOKEN_EXPIRE_SECONDS': 60 * 60,
     'REFRESH_TOKEN_EXPIRE_SECONDS': None,
     'ROTATE_REFRESH_TOKEN': True,
+    # A used-up refresh token coming back means it was copied: revoke its whole chain, thief's copy included.
+    'REFRESH_TOKEN_REUSE_PROTECTION': True,
     'REFRESH_TOKEN_GRACE_PERIOD_SECONDS': 120,  # two refreshes racing must not sign the app out
     'PKCE_REQUIRED': True,
     'ALLOW_LOCALHOST_LOOPBACK': True,  # desktop apps take the reply on a random localhost port (RFC 8252)
@@ -183,7 +185,8 @@ OAUTH2_PROVIDER = {
 # the API and admin logins together (else the API is a password oracle for admin accounts): per username
 # and IP, per username from anywhere, and per IP on the admin login. Mobile carriers share IPs, so the
 # API login keeps only its per-minute IP throttle, not an IP lockout.
-# Tradeoff: locking a customer out takes failures from ~10 IPs, not one; staff stay at LOGIN_MAX_FAILS.
+# Tradeoff: locking anyone out (staff too) takes failures from ~10 IPs, not one; in return a botnet gets
+# LOGIN_MAX_FAILS_PER_ACCOUNT guesses per lockout window at a staff account.
 LOGIN_MAX_FAILS = 5
 LOGIN_MAX_FAILS_PER_ACCOUNT = 50
 LOGIN_LOCKOUT_SECONDS = 15 * 60

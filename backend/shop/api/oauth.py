@@ -111,8 +111,9 @@ class RevokeToken(IpLimited, dot.RevokeTokenView):
 
 class AppRegistration(IpLimited):
     """DOT's self-registration (RFC 7591 register/ and its RFC 7592 updates), refusing names that pass as the
-    shop's own and, for new apps, more than the app_register rate per IP."""
+    shop's own, grant types other than a buyer's sign-in and, for new apps, more than the app_register rate per IP."""
     ip_throttle = AppRegisterThrottle
+    GRANT_TYPES = {"authorization_code", "refresh_token"}  # what the metadata advertises; DOT would take more
 
     def dispatch(self, request, *args, **kwargs):
         if request.method in ("POST", "PUT"):
@@ -121,10 +122,15 @@ class AppRegistration(IpLimited):
             except ValueError:
                 data = None  # DOT answers bad JSON itself
             if isinstance(data, dict) and borrows_shop_name(data.get("client_name")):
-                return JsonResponse({"error": "invalid_client_metadata",
-                                     "error_description": "An app can't use the shop's name. Pick another."},
-                                    status=400)
+                return self.refuse("An app can't use the shop's name. Pick another.")
+            grants = data.get("grant_types") if isinstance(data, dict) else None
+            if isinstance(grants, list) and not set(map(str, grants)) <= self.GRANT_TYPES:
+                return self.refuse("Apps sign in for a buyer only: grant_types authorization_code and refresh_token.")
         return super().dispatch(request, *args, **kwargs)
+
+    @staticmethod
+    def refuse(description):
+        return JsonResponse({"error": "invalid_client_metadata", "error_description": description}, status=400)
 
 
 class Register(AppRegistration, dot.DynamicClientRegistrationView):
