@@ -1701,6 +1701,16 @@ class AiAppSignInTests(APITestCase):
         return APIClient().post("/api/oauth/token/", {"grant_type": "refresh_token", "refresh_token": refresh_token,
                                                       "client_id": self.client_id})
 
+    def test_app_endpoints_need_no_csrf_cookie(self):
+        # AI apps have no browser cookies; the default test client skips CSRF, so turn the check on.
+        c = APIClient(enforce_csrf_checks=True)
+        reg = c.post("/api/oauth/register/", {
+            "client_name": "Claude Code", "redirect_uris": [self.REDIRECT], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, format="json")
+        self.assertEqual(reg.status_code, 201, reg.content)
+        for url in ("/api/oauth/token/", "/api/oauth/revoke_token/"):
+            self.assertNotEqual(c.post(url, {"client_id": self.client_id}).status_code, 403, url)
+
     def test_metadata_lists_the_endpoints(self):
         meta = self.client.get("/.well-known/oauth-authorization-server").json()
         self.assertEqual(meta["issuer"], "http://testserver")

@@ -89,7 +89,8 @@ It never touches the database; each tool is a few calls to `/api`.
 cd mcp-server
 uv venv --python 3.15 .venv && uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python -m haat_mcp                  # http://127.0.0.1:8100/mcp (env vars: see .env.example)
-claude mcp add --transport http haat http://127.0.0.1:8100/mcp   # then /mcp in Claude Code to sign in
+# Name it anything but "haat": Claude Code signs up as "Claude Code (<name>)", and apps can't use the shop's name.
+claude mcp add --transport http shop http://127.0.0.1:8100/mcp   # then /mcp in Claude Code to sign in
 ```
 
 - **Login once, required.** Every request needs a token, so even listing the tools does. On first connect the
